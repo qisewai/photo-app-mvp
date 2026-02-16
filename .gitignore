@@ -1,6 +1,32 @@
+# ---- OS / Editor ----
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# ---- Root package manager cache ----
+node_modules/
+.pnpm-store/
+.npm/
+
+# ---- Web Admin (Vite + TS) ----
 web-admin/node_modules/
 web-admin/dist/
 web-admin/*.tsbuildinfo
 web-admin/vite.config.js
 web-admin/vite.config.d.ts
+
+# ---- Rust backend ----
+backend/target/
+backend/preview_cache/
+backend/*.db
 backend/web_dist/
+
+# ---- Android / Gradle ----
+android/.gradle/
+android/build/
+android/app/build/
+
+# ---- IDE files ----
+.idea/
+.vscode/
