@@ -4,6 +4,7 @@ ADDED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml:2:1
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml:2:1-26:12
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml:2:1-26:12
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml:2:1-26:12
+MERGED from [com.google.accompanist:accompanist-systemuicontroller:0.34.0] /home/ning/.gradle/caches/8.10/transforms/49716e956e991072f241df1f073a87ca/transformed/accompanist-systemuicontroller-0.34.0/AndroidManifest.xml:17:1-23:12
 MERGED from [com.google.android.material:material:1.12.0] /home/ning/.gradle/caches/8.10/transforms/a085710303035826341e7242dde12a3e/transformed/material-1.12.0/AndroidManifest.xml:17:1-24:12
 MERGED from [androidx.constraintlayout:constraintlayout:2.0.1] /home/ning/.gradle/caches/8.10/transforms/da20022714f1be879cfb9be43ac445df/transformed/constraintlayout-2.0.1/AndroidManifest.xml:2:1-11:12
 MERGED from [io.coil-kt:coil-compose:2.7.0] /home/ning/.gradle/caches/8.10/transforms/90448c4488b62b80814ca389584d6008/transformed/coil-compose-2.7.0/AndroidManifest.xml:2:1-7:12
@@ -19,20 +20,25 @@ MERGED from [androidx.dynamicanimation:dynamicanimation:1.0.0] /home/ning/.gradl
 MERGED from [androidx.vectordrawable:vectordrawable-animated:1.1.0] /home/ning/.gradle/caches/8.10/transforms/552f3b29163a2997e2f9f25bb85e0bea/transformed/vectordrawable-animated-1.1.0/AndroidManifest.xml:17:1-24:12
 MERGED from [androidx.vectordrawable:vectordrawable:1.1.0] /home/ning/.gradle/caches/8.10/transforms/4b409a87733afbabfbae4ee48c0b30eb/transformed/vectordrawable-1.1.0/AndroidManifest.xml:17:1-24:12
 MERGED from [androidx.viewpager2:viewpager2:1.0.0] /home/ning/.gradle/caches/8.10/transforms/a73ee7088b191a8aff2497d7b23d7958/transformed/viewpager2-1.0.0/AndroidManifest.xml:17:1-24:12
+MERGED from [com.google.accompanist:accompanist-flowlayout:0.34.0] /home/ning/.gradle/caches/8.10/transforms/fb6f91b7bd7ec935ea830645db3210e1/transformed/accompanist-flowlayout-0.34.0/AndroidManifest.xml:17:1-23:12
+MERGED from [com.google.accompanist:accompanist-swiperefresh:0.34.0] /home/ning/.gradle/caches/8.10/transforms/f0aa05511f90deedbfbbf75377459d6e/transformed/accompanist-swiperefresh-0.34.0/AndroidManifest.xml:17:1-23:12
+MERGED from [com.google.accompanist:accompanist-placeholder-material3:0.34.0] /home/ning/.gradle/caches/8.10/transforms/27172ee175d7aa3dfde22975c08f43eb/transformed/accompanist-placeholder-material3-0.34.0/AndroidManifest.xml:17:1-23:12
+MERGED from [com.google.accompanist:accompanist-placeholder:0.34.0] /home/ning/.gradle/caches/8.10/transforms/10ad218b890b2c44d3098208dc7ad0db/transformed/accompanist-placeholder-0.34.0/AndroidManifest.xml:17:1-23:12
 MERGED from [androidx.compose.material3:material3-android:1.2.1] /home/ning/.gradle/caches/8.10/transforms/a4755f8589151dd3f849cc18d49db9a9/transformed/material3-release/AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.compose.material:material-ripple-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/6efd1b866066e503e5a58a23d4e27bf8/transformed/material-ripple-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.material:material-icons-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/8bcc3cecf5d5211dc847c3505ace50c1/transformed/material-icons-core-release/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.compose.material:material-icons-extended-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/9d18047197484413ad385251bd476cc1/transformed/material-icons-extended-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.material:material-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/0b9172f828aedfc2cbbdba45ed2260ef/transformed/material-release/AndroidManifest.xml:2:1-7:12
-MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:2:1-7:12
-MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.foundation:foundation-layout-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/137ec96c74ea9de6a92a9af9eed0c11c/transformed/foundation-layout-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.foundation:foundation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/981a5f3966a079cf6dbf481395b0ea19/transformed/foundation-release/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.ui:ui-tooling-data-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c8b6f490fdfd466024af508a45568d41/transformed/ui-tooling-data-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.ui:ui-unit-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/ddb99f4b1bcd2d8ba53fb401af87d42d/transformed/ui-unit-release/AndroidManifest.xml:2:1-7:12
-MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:2:1-7:12
-MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.ui:ui-text-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/56f187ca907b1354828fd44377aefca6/transformed/ui-text-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.ui:ui-graphics-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/96bed148653da8656bc254cea8ebadf4/transformed/ui-graphics-release/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.compose.ui:ui-tooling-preview-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c24ef43f8311f433764f5d36661e105d/transformed/ui-tooling-preview-release/AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.compose.ui:ui-tooling-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c70e906d853fdd93be6007fe440c9e96/transformed/ui-tooling-release/AndroidManifest.xml:17:1-28:12
 MERGED from [androidx.compose.ui:ui-test-manifest:1.6.8] /home/ning/.gradle/caches/8.10/transforms/6844f92b7a006b176c7efdcfa9b224aa/transformed/ui-test-manifest-1.6.8/AndroidManifest.xml:17:1-28:12
@@ -43,8 +49,8 @@ MERGED from [androidx.legacy:legacy-support-core-utils:1.0.0] /home/ning/.gradle
 MERGED from [androidx.loader:loader:1.0.0] /home/ning/.gradle/caches/8.10/transforms/7f07eb5cd6c2a2b845df76369b892a6e/transformed/loader-1.0.0/AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.emoji2:emoji2-views-helper:1.3.0] /home/ning/.gradle/caches/8.10/transforms/c0edc4afd45f64363479262ceb37afb3/transformed/emoji2-views-helper-1.3.0/AndroidManifest.xml:2:1-7:12
 MERGED from [androidx.emoji2:emoji2:1.3.0] /home/ning/.gradle/caches/8.10/transforms/7c72e74b74a5a2f0f978a536ea99477d/transformed/emoji2-1.3.0/AndroidManifest.xml:17:1-35:12
-MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:17:1-35:12
 MERGED from [androidx.lifecycle:lifecycle-livedata-core-ktx:2.8.4] /home/ning/.gradle/caches/8.10/transforms/d3b05f4bc5f73909fefe33f467b2d2d7/transformed/lifecycle-livedata-core-ktx-2.8.4/AndroidManifest.xml:2:1-7:12
+MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:17:1-35:12
 MERGED from [androidx.lifecycle:lifecycle-livedata:2.8.4] /home/ning/.gradle/caches/8.10/transforms/fcdb675cf2250524238f017fe119d4b5/transformed/lifecycle-livedata-2.8.4/AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.lifecycle:lifecycle-livedata-core:2.8.4] /home/ning/.gradle/caches/8.10/transforms/ae174bbd803941c14c742d9fac1fd083/transformed/lifecycle-livedata-core-2.8.4/AndroidManifest.xml:17:1-22:12
 MERGED from [androidx.lifecycle:lifecycle-viewmodel:2.8.4] /home/ning/.gradle/caches/8.10/transforms/3daa8350b8c3f31d8cb25dae78bd17e5/transformed/lifecycle-viewmodel-2.8.4/AndroidManifest.xml:2:1-5:12
@@ -156,6 +162,8 @@ uses-sdk
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml reason: use-sdk injection requested
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml
 INJECTED from /home/ning/photo-app-mvp/android/app/src/main/AndroidManifest.xml
+MERGED from [com.google.accompanist:accompanist-systemuicontroller:0.34.0] /home/ning/.gradle/caches/8.10/transforms/49716e956e991072f241df1f073a87ca/transformed/accompanist-systemuicontroller-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-systemuicontroller:0.34.0] /home/ning/.gradle/caches/8.10/transforms/49716e956e991072f241df1f073a87ca/transformed/accompanist-systemuicontroller-0.34.0/AndroidManifest.xml:21:5-44
 MERGED from [com.google.android.material:material:1.12.0] /home/ning/.gradle/caches/8.10/transforms/a085710303035826341e7242dde12a3e/transformed/material-1.12.0/AndroidManifest.xml:20:5-44
 MERGED from [com.google.android.material:material:1.12.0] /home/ning/.gradle/caches/8.10/transforms/a085710303035826341e7242dde12a3e/transformed/material-1.12.0/AndroidManifest.xml:20:5-44
 MERGED from [androidx.constraintlayout:constraintlayout:2.0.1] /home/ning/.gradle/caches/8.10/transforms/da20022714f1be879cfb9be43ac445df/transformed/constraintlayout-2.0.1/AndroidManifest.xml:5:5-7:41
@@ -186,34 +194,44 @@ MERGED from [androidx.vectordrawable:vectordrawable:1.1.0] /home/ning/.gradle/ca
 MERGED from [androidx.vectordrawable:vectordrawable:1.1.0] /home/ning/.gradle/caches/8.10/transforms/4b409a87733afbabfbae4ee48c0b30eb/transformed/vectordrawable-1.1.0/AndroidManifest.xml:20:5-22:41
 MERGED from [androidx.viewpager2:viewpager2:1.0.0] /home/ning/.gradle/caches/8.10/transforms/a73ee7088b191a8aff2497d7b23d7958/transformed/viewpager2-1.0.0/AndroidManifest.xml:20:5-22:41
 MERGED from [androidx.viewpager2:viewpager2:1.0.0] /home/ning/.gradle/caches/8.10/transforms/a73ee7088b191a8aff2497d7b23d7958/transformed/viewpager2-1.0.0/AndroidManifest.xml:20:5-22:41
+MERGED from [com.google.accompanist:accompanist-flowlayout:0.34.0] /home/ning/.gradle/caches/8.10/transforms/fb6f91b7bd7ec935ea830645db3210e1/transformed/accompanist-flowlayout-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-flowlayout:0.34.0] /home/ning/.gradle/caches/8.10/transforms/fb6f91b7bd7ec935ea830645db3210e1/transformed/accompanist-flowlayout-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-swiperefresh:0.34.0] /home/ning/.gradle/caches/8.10/transforms/f0aa05511f90deedbfbbf75377459d6e/transformed/accompanist-swiperefresh-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-swiperefresh:0.34.0] /home/ning/.gradle/caches/8.10/transforms/f0aa05511f90deedbfbbf75377459d6e/transformed/accompanist-swiperefresh-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-placeholder-material3:0.34.0] /home/ning/.gradle/caches/8.10/transforms/27172ee175d7aa3dfde22975c08f43eb/transformed/accompanist-placeholder-material3-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-placeholder-material3:0.34.0] /home/ning/.gradle/caches/8.10/transforms/27172ee175d7aa3dfde22975c08f43eb/transformed/accompanist-placeholder-material3-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-placeholder:0.34.0] /home/ning/.gradle/caches/8.10/transforms/10ad218b890b2c44d3098208dc7ad0db/transformed/accompanist-placeholder-0.34.0/AndroidManifest.xml:21:5-44
+MERGED from [com.google.accompanist:accompanist-placeholder:0.34.0] /home/ning/.gradle/caches/8.10/transforms/10ad218b890b2c44d3098208dc7ad0db/transformed/accompanist-placeholder-0.34.0/AndroidManifest.xml:21:5-44
 MERGED from [androidx.compose.material3:material3-android:1.2.1] /home/ning/.gradle/caches/8.10/transforms/a4755f8589151dd3f849cc18d49db9a9/transformed/material3-release/AndroidManifest.xml:20:5-44
 MERGED from [androidx.compose.material3:material3-android:1.2.1] /home/ning/.gradle/caches/8.10/transforms/a4755f8589151dd3f849cc18d49db9a9/transformed/material3-release/AndroidManifest.xml:20:5-44
 MERGED from [androidx.compose.material:material-ripple-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/6efd1b866066e503e5a58a23d4e27bf8/transformed/material-ripple-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.material:material-ripple-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/6efd1b866066e503e5a58a23d4e27bf8/transformed/material-ripple-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.material:material-icons-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/8bcc3cecf5d5211dc847c3505ace50c1/transformed/material-icons-core-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.material:material-icons-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/8bcc3cecf5d5211dc847c3505ace50c1/transformed/material-icons-core-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.material:material-icons-extended-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/9d18047197484413ad385251bd476cc1/transformed/material-icons-extended-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.material:material-icons-extended-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/9d18047197484413ad385251bd476cc1/transformed/material-icons-extended-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.material:material-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/0b9172f828aedfc2cbbdba45ed2260ef/transformed/material-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.material:material-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/0b9172f828aedfc2cbbdba45ed2260ef/transformed/material-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.foundation:foundation-layout-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/137ec96c74ea9de6a92a9af9eed0c11c/transformed/foundation-layout-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.foundation:foundation-layout-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/137ec96c74ea9de6a92a9af9eed0c11c/transformed/foundation-layout-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.foundation:foundation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/981a5f3966a079cf6dbf481395b0ea19/transformed/foundation-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.foundation:foundation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/981a5f3966a079cf6dbf481395b0ea19/transformed/foundation-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.animation:animation-core-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/549a4ec09cae4ae69888810d06dd5ec6/transformed/animation-core-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.animation:animation-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/3ea7e696742cc47ccb585bf6b30d9519/transformed/animation-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-tooling-data-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c8b6f490fdfd466024af508a45568d41/transformed/ui-tooling-data-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-tooling-data-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c8b6f490fdfd466024af508a45568d41/transformed/ui-tooling-data-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-unit-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/ddb99f4b1bcd2d8ba53fb401af87d42d/transformed/ui-unit-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-unit-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/ddb99f4b1bcd2d8ba53fb401af87d42d/transformed/ui-unit-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:5:5-44
-MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-text-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/56f187ca907b1354828fd44377aefca6/transformed/ui-text-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-text-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/56f187ca907b1354828fd44377aefca6/transformed/ui-text-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-graphics-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/96bed148653da8656bc254cea8ebadf4/transformed/ui-graphics-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-graphics-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/96bed148653da8656bc254cea8ebadf4/transformed/ui-graphics-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.ui:ui-geometry-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/39b4fdc8e4f0c9449285179d8aa8d65e/transformed/ui-geometry-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:5:5-44
+MERGED from [androidx.compose.ui:ui-util-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/935ff8aa7f0503878284bb78d2a571d5/transformed/ui-util-release/AndroidManifest.xml:5:5-44
 MERGED from [androidx.compose.ui:ui-tooling-preview-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c24ef43f8311f433764f5d36661e105d/transformed/ui-tooling-preview-release/AndroidManifest.xml:20:5-44
 MERGED from [androidx.compose.ui:ui-tooling-preview-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c24ef43f8311f433764f5d36661e105d/transformed/ui-tooling-preview-release/AndroidManifest.xml:20:5-44
 MERGED from [androidx.compose.ui:ui-tooling-android:1.6.8] /home/ning/.gradle/caches/8.10/transforms/c70e906d853fdd93be6007fe440c9e96/transformed/ui-tooling-release/AndroidManifest.xml:20:5-44
@@ -234,10 +252,10 @@ MERGED from [androidx.emoji2:emoji2-views-helper:1.3.0] /home/ning/.gradle/cache
 MERGED from [androidx.emoji2:emoji2-views-helper:1.3.0] /home/ning/.gradle/caches/8.10/transforms/c0edc4afd45f64363479262ceb37afb3/transformed/emoji2-views-helper-1.3.0/AndroidManifest.xml:5:5-44
 MERGED from [androidx.emoji2:emoji2:1.3.0] /home/ning/.gradle/caches/8.10/transforms/7c72e74b74a5a2f0f978a536ea99477d/transformed/emoji2-1.3.0/AndroidManifest.xml:21:5-44
 MERGED from [androidx.emoji2:emoji2:1.3.0] /home/ning/.gradle/caches/8.10/transforms/7c72e74b74a5a2f0f978a536ea99477d/transformed/emoji2-1.3.0/AndroidManifest.xml:21:5-44
-MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:21:5-44
-MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:21:5-44
 MERGED from [androidx.lifecycle:lifecycle-livedata-core-ktx:2.8.4] /home/ning/.gradle/caches/8.10/transforms/d3b05f4bc5f73909fefe33f467b2d2d7/transformed/lifecycle-livedata-core-ktx-2.8.4/AndroidManifest.xml:5:5-44
 MERGED from [androidx.lifecycle:lifecycle-livedata-core-ktx:2.8.4] /home/ning/.gradle/caches/8.10/transforms/d3b05f4bc5f73909fefe33f467b2d2d7/transformed/lifecycle-livedata-core-ktx-2.8.4/AndroidManifest.xml:5:5-44
+MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:21:5-44
+MERGED from [androidx.lifecycle:lifecycle-process:2.8.4] /home/ning/.gradle/caches/8.10/transforms/0c75ce9a1a8325f0c2960e195f9af58d/transformed/lifecycle-process-2.8.4/AndroidManifest.xml:21:5-44
 MERGED from [androidx.lifecycle:lifecycle-livedata:2.8.4] /home/ning/.gradle/caches/8.10/transforms/fcdb675cf2250524238f017fe119d4b5/transformed/lifecycle-livedata-2.8.4/AndroidManifest.xml:20:5-44
 MERGED from [androidx.lifecycle:lifecycle-livedata:2.8.4] /home/ning/.gradle/caches/8.10/transforms/fcdb675cf2250524238f017fe119d4b5/transformed/lifecycle-livedata-2.8.4/AndroidManifest.xml:20:5-44
 MERGED from [androidx.lifecycle:lifecycle-livedata-core:2.8.4] /home/ning/.gradle/caches/8.10/transforms/ae174bbd803941c14c742d9fac1fd083/transformed/lifecycle-livedata-core-2.8.4/AndroidManifest.xml:20:5-44

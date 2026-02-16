@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.example.photoapp-mergeDebugResources-58:/values-pt-rBR/values-pt-rBR.xml",
+            "outputFile": "com.example.photoapp-mergeDebugResources-59:/values-pt-rBR/values-pt-rBR.xml",
             "map": [
                 {
                     "source": "/home/ning/.gradle/caches/8.10/transforms/3efbf2f0d3fbc058b881470943f7e25c/transformed/ui-release/res/values-pt-rBR/values-pt-rBR.xml",

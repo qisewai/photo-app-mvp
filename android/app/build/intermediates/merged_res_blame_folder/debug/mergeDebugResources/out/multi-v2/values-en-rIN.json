@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.example.photoapp-mergeDebugResources-58:/values-en-rIN/values-en-rIN.xml",
+            "outputFile": "com.example.photoapp-mergeDebugResources-59:/values-en-rIN/values-en-rIN.xml",
             "map": [
                 {
                     "source": "/home/ning/.gradle/caches/8.10/transforms/20b4f00a158a4993c7010134519943af/transformed/core-1.13.1/res/values-en-rIN/values-en-rIN.xml",

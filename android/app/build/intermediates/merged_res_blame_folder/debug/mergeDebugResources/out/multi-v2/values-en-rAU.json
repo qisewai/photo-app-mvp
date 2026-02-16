@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.example.photoapp-mergeDebugResources-58:/values-en-rAU/values-en-rAU.xml",
+            "outputFile": "com.example.photoapp-mergeDebugResources-59:/values-en-rAU/values-en-rAU.xml",
             "map": [
                 {
                     "source": "/home/ning/.gradle/caches/8.10/transforms/3efbf2f0d3fbc058b881470943f7e25c/transformed/ui-release/res/values-en-rAU/values-en-rAU.xml",

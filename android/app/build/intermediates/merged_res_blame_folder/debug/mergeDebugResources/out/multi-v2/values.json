@@ -1,7 +1,7 @@
 {
     "logs": [
         {
-            "outputFile": "com.example.photoapp-mergeDebugResources-58:/values/values.xml",
+            "outputFile": "com.example.photoapp-mergeDebugResources-59:/values/values.xml",
             "map": [
                 {
                     "source": "/home/ning/.gradle/caches/8.10/transforms/097f7f73f39dc426a614a83506e3f9f9/transformed/transition-1.5.0/res/values/values.xml",
