@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use walkdir::WalkDir;
 
@@ -29,6 +29,7 @@ struct AppState {
     db_path: PathBuf,                                    // SQLite 数据库文件路径
     default_root: PathBuf,                               // 默认扫描根目录
     preview_cache_dir: PathBuf,                          // 预览图缓存目录
+    preview_workers: Arc<Semaphore>,                     // 预览任务并发闸门
     admin_username: String,                              // 管理后台用户名
     admin_password: String,                              // 管理后台密码
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>, // token 到会话信息的映射
@@ -156,6 +157,15 @@ async fn main() -> anyhow::Result<()> {
     let default_root = std::env::var("PHOTO_ROOT_DIR").unwrap_or_else(|_| "./data".to_string());
     let preview_cache_dir =
         std::env::var("PHOTO_PREVIEW_CACHE_DIR").unwrap_or_else(|_| "./preview_cache".to_string());
+    let preview_concurrency = std::env::var("PHOTO_PREVIEW_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|value| value.get().clamp(2, 8))
+                .unwrap_or(4)
+        });
     let bind_addr = std::env::var("PHOTO_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
     let admin_username = std::env::var("PHOTO_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
     let admin_password =
@@ -165,6 +175,7 @@ async fn main() -> anyhow::Result<()> {
         db_path: PathBuf::from(db_path),
         default_root: PathBuf::from(default_root),
         preview_cache_dir: PathBuf::from(preview_cache_dir),
+        preview_workers: Arc::new(Semaphore::new(preview_concurrency)),
         admin_username,
         admin_password,
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -541,6 +552,7 @@ async fn read_preview_photo(
         let cache_dir = state.preview_cache_dir.clone();
         let max_edge = size.max_edge();
         let cache_tag = size.cache_tag().to_string();
+        let _permit = acquire_preview_permit(state).await?;
 
         let preview_result = tokio::task::spawn_blocking(move || {
             generate_heic_preview(&source_file, &cache_dir, max_edge, &cache_tag)
@@ -569,6 +581,7 @@ async fn read_preview_photo(
     let cache_dir = state.preview_cache_dir.clone();
     let max_edge = size.max_edge();
     let cache_tag = size.cache_tag().to_string();
+    let _permit = acquire_preview_permit(state).await?;
     let preview_result = tokio::task::spawn_blocking(move || {
         generate_raster_preview(&source_file, &cache_dir, max_edge, &cache_tag)
     })
@@ -593,6 +606,17 @@ async fn read_preview_photo(
     let mime = mime_guess::from_path(&canonical_file).first_or_octet_stream();
     let response = ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response();
     Ok(attach_image_cache_headers(response, &etag))
+}
+
+async fn acquire_preview_permit(
+    state: &AppState,
+) -> Result<OwnedSemaphorePermit, (StatusCode, String)> {
+    state.preview_workers.clone().acquire_owned().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("预览并发控制异常: {e}"),
+        )
+    })
 }
 
 fn attach_image_cache_headers(mut response: Response, etag: &str) -> Response {

@@ -16,8 +16,7 @@ interface PhotoWallProps {
   onLoadMore: () => void; // 拉取下一页回调
 }
 
-const OVERSCAN_ROWS = 12;
-const PREFETCH_AHEAD_ROWS = 12;
+const OVERSCAN_ROWS = 6;
 
 function PhotoWallImpl({
   photos,
@@ -31,7 +30,6 @@ function PhotoWallImpl({
 }: PhotoWallProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const prefetchedUrlsRef = useRef<Set<string>>(new Set()); // 已预取过的缩略图 URL
   const [containerWidth, setContainerWidth] = useState(0);
 
   // 监听容器宽度，驱动网格列数计算
@@ -91,45 +89,6 @@ function PhotoWallImpl({
       onLoadMore();
     }
   }, [hasNextPage, isFetchingNextPage, onLoadMore, rowCount, virtualRows]);
-
-  // 预取可视区前方若干行缩略图，减少滚动到新区域时的空白等待
-  useEffect(() => {
-    if (virtualRows.length === 0 || photos.length === 0) {
-      return;
-    }
-
-    const lastVisibleRow = virtualRows.at(-1);
-    if (!lastVisibleRow) {
-      return;
-    }
-    const lastVisible = lastVisibleRow.index;
-    const prefetchEnd = Math.min(rowCount - 1, lastVisible + PREFETCH_AHEAD_ROWS);
-
-    for (let row = lastVisible + 1; row <= prefetchEnd; row += 1) {
-      const start = row * columnCount;
-      const end = Math.min(start + columnCount, photos.length);
-
-      for (let i = start; i < end; i += 1) {
-        const photo = photos[i];
-        if (!photo) {
-          continue;
-        }
-        const url = buildPreviewUrl(photo.path, "thumb");
-        if (prefetchedUrlsRef.current.has(url)) {
-          continue;
-        }
-        prefetchedUrlsRef.current.add(url);
-        const image = new Image();
-        image.decoding = "async";
-        image.src = url;
-      }
-    }
-
-    // 防止集合无限增长，达到阈值后清空重新累计
-    if (prefetchedUrlsRef.current.size > 6000) {
-      prefetchedUrlsRef.current.clear();
-    }
-  }, [buildPreviewUrl, columnCount, photos, rowCount, virtualRows]);
 
   if (photos.length === 0) {
     return <div className="photo-empty">暂无图片，先执行一次目录扫描。</div>;
