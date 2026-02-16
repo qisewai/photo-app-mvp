@@ -1,0 +1,10 @@
+[
+    {
+        "merged": "/home/ning/.gradle/daemon/8.10/com.example.photoapp-debug-60:/xml_network_security_config.xml.flat",
+        "source": "/home/ning/.gradle/daemon/8.10/com.example.photoapp-main-62:/xml/network_security_config.xml"
+    },
+    {
+        "merged": "com.example.photoapp-debug-60:/xml_network_security_config.xml.flat",
+        "source": "com.example.photoapp-main-62:/xml/network_security_config.xml"
+    }
+]

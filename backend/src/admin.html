@@ -1,0 +1,1164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Photo Admin</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --card: #ffffff;
+      --text: #111827;
+      --muted: #6b7280;
+      --primary: #0f766e;
+      --primary-dark: #0b5d57;
+      --border: #e5e7eb;
+    }
+
+    * {
+      box-sizing: border-box;
+      font-family: "PingFang SC", "Noto Sans SC", "Microsoft Yahei", sans-serif;
+    }
+
+    body {
+      margin: 0;
+      background: linear-gradient(160deg, #edf6ff 0%, #f5f7fb 40%, #ecfdf5 100%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    .container {
+      width: min(1120px, calc(100vw - 24px));
+      margin: 16px auto;
+      display: grid;
+      gap: 12px;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      box-shadow: 0 8px 18px rgba(15, 23, 42, 0.05);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 20px;
+    }
+
+    .muted {
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    input, select {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      min-width: 180px;
+      outline: none;
+      font-size: 14px;
+      background: #fff;
+    }
+
+    input:focus, select:focus {
+      border-color: #10b981;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.16);
+    }
+
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 14px;
+      cursor: pointer;
+      background: var(--primary);
+      color: #fff;
+    }
+
+    button:hover {
+      background: var(--primary-dark);
+    }
+
+    button.secondary {
+      background: #374151;
+    }
+
+    .hidden {
+      display: none;
+    }
+
+    .photo-grid {
+      margin-top: 10px;
+      display: block;
+    }
+
+    .masonry-grid {
+      column-count: 5;
+      column-gap: 12px;
+    }
+
+    .photo-grid.empty {
+      column-count: 1;
+    }
+
+    @media (max-width: 1200px) {
+      .masonry-grid {
+        column-count: 4;
+      }
+    }
+
+    @media (max-width: 980px) {
+      .masonry-grid {
+        column-count: 3;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .masonry-grid {
+        column-count: 2;
+      }
+    }
+
+    @media (max-width: 460px) {
+      .masonry-grid {
+        column-count: 1;
+      }
+    }
+
+    .photo-grid.grouped {
+      column-count: 1;
+      column-gap: 0;
+    }
+
+    .photo-group {
+      margin-bottom: 14px;
+      break-inside: avoid;
+    }
+
+    .photo-group-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: linear-gradient(90deg, #f8fafc 0%, #eef2ff 100%);
+    }
+
+    .photo-group-title {
+      font-size: 14px;
+      margin: 0;
+      color: #0f172a;
+    }
+
+    .photo-item {
+      position: relative;
+      display: inline-block;
+      width: 100%;
+      margin: 0 0 12px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #fff;
+      border: 1px solid var(--border);
+      break-inside: avoid;
+      box-shadow: 0 6px 14px rgba(15, 23, 42, 0.08);
+    }
+
+    .photo-item img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+      background: #f3f4f6;
+      opacity: 0;
+      transition: opacity .2s ease;
+    }
+
+    .photo-item.ready img {
+      opacity: 1;
+    }
+
+    .photo-media {
+      width: 100%;
+      background: linear-gradient(135deg, #e5e7eb 0%, #dbeafe 50%, #dcfce7 100%);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+
+    .photo-item.ready .photo-media {
+      animation: none;
+    }
+
+    .photo-media img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    .photo-meta {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 10px;
+      display: grid;
+      gap: 4px;
+      font-size: 12px;
+      color: #ffffff;
+      background: linear-gradient(0deg, rgba(15, 23, 42, 0.86) 0%, rgba(15, 23, 42, 0.05) 100%);
+      opacity: 0;
+      transition: opacity .18s ease;
+    }
+
+    .photo-item:hover .photo-meta {
+      opacity: 1;
+    }
+
+    @media (hover: none) {
+      .photo-meta {
+        position: static;
+        opacity: 1;
+        color: #e5e7eb;
+        background: #111827;
+      }
+    }
+
+    .photo-meta a {
+      color: #a7f3d0;
+      text-decoration: none;
+    }
+
+    .photo-meta a:hover {
+      text-decoration: underline;
+    }
+
+    .meta-btn {
+      border: 0;
+      background: rgba(255, 255, 255, 0.2);
+      color: #e5e7eb;
+      border-radius: 8px;
+      padding: 4px 8px;
+      width: fit-content;
+      cursor: pointer;
+      font-size: 12px;
+    }
+
+    .meta-btn:hover {
+      background: rgba(255, 255, 255, 0.35);
+    }
+
+    .status {
+      min-height: 20px;
+      font-size: 13px;
+      color: #0369a1;
+    }
+
+    .empty-note {
+      padding: 24px 12px;
+      text-align: center;
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      background: #fff;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background: rgba(3, 7, 18, 0.86);
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: 10px;
+      gap: 8px;
+    }
+
+    .lightbox.hidden {
+      display: none;
+    }
+
+    .lightbox-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      color: #e5e7eb;
+      background: rgba(17, 24, 39, 0.7);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 12px;
+      padding: 8px 10px;
+    }
+
+    .lightbox-title {
+      max-width: min(60vw, 680px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 13px;
+    }
+
+    .lightbox-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .lightbox-btn {
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.78);
+      color: #e5e7eb;
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    .lightbox-btn:hover {
+      background: rgba(51, 65, 85, 0.9);
+    }
+
+    .lightbox-stage {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+    }
+
+    .lightbox-image {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      transform-origin: center center;
+      transition: transform .15s ease;
+      user-select: none;
+      -webkit-user-drag: none;
+      cursor: zoom-in;
+    }
+
+    .lightbox-image.zoomed {
+      cursor: zoom-out;
+    }
+
+    .lightbox-nav {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 42px;
+      height: 42px;
+      border-radius: 50%;
+      border: 1px solid rgba(148, 163, 184, 0.4);
+      background: rgba(17, 24, 39, 0.75);
+      color: #e5e7eb;
+      font-size: 22px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .lightbox-nav.left {
+      left: 12px;
+    }
+
+    .lightbox-nav.right {
+      right: 12px;
+    }
+
+    .lightbox-footer {
+      color: #cbd5e1;
+      font-size: 12px;
+      text-align: center;
+    }
+
+    @keyframes pulse {
+      0% {
+        filter: brightness(1);
+      }
+      50% {
+        filter: brightness(0.92);
+      }
+      100% {
+        filter: brightness(1);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <section class="card">
+      <h1>照片管理后台</h1>
+      <div class="muted">页面已嵌入 Rust 可执行程序，登录后可扫描目录并浏览图片。</div>
+    </section>
+
+    <section id="loginCard" class="card">
+      <div class="row">
+        <input id="username" placeholder="用户名" value="admin" />
+        <input id="password" type="password" placeholder="密码" value="admin123" />
+        <button id="loginBtn">登录</button>
+      </div>
+      <div class="muted" style="margin-top:8px;">默认账号密码可通过后端环境变量 `PHOTO_ADMIN_USER` / `PHOTO_ADMIN_PASS` 修改。</div>
+    </section>
+
+    <section id="mainCard" class="card hidden">
+      <div class="row" style="justify-content:space-between;">
+        <div class="row">
+          <strong id="currentUser">未登录</strong>
+          <span id="expireText" class="muted"></span>
+        </div>
+        <button id="logoutBtn" class="secondary">退出登录</button>
+      </div>
+
+      <div class="row" style="margin-top:10px;">
+        <input id="rootPath" style="min-width:360px;" placeholder="扫描目录（留空使用后端默认目录）" />
+        <select id="groupBy" title="分组方式">
+          <option value="none">不分组</option>
+          <option value="day">按天</option>
+          <option value="week">按周</option>
+          <option value="month">按月</option>
+          <option value="year">按年</option>
+        </select>
+        <button id="scanBtn">扫描目录</button>
+        <button id="refreshBtn" class="secondary">刷新图片</button>
+      </div>
+      <div id="heicHint" class="muted" style="margin-top:6px;"></div>
+      <div id="status" class="status"></div>
+    </section>
+
+    <section id="photosCard" class="card hidden">
+      <div class="row" style="justify-content:space-between;">
+        <strong>图片墙</strong>
+        <div class="row">
+          <span id="pageText" class="muted">等待加载</span>
+        </div>
+      </div>
+      <div id="photoGrid" class="photo-grid masonry-grid"></div>
+      <div id="infiniteSentinel" class="muted" style="text-align:center;padding:10px 0;">下滑自动加载更多</div>
+    </section>
+  </div>
+
+  <div id="lightbox" class="lightbox hidden" aria-hidden="true">
+    <div class="lightbox-toolbar">
+      <div id="lightboxTitle" class="lightbox-title">图片浏览</div>
+      <div class="lightbox-controls">
+        <button id="lbPrevTop" class="lightbox-btn" type="button">上一张</button>
+        <button id="lbNextTop" class="lightbox-btn" type="button">下一张</button>
+        <button id="lbZoomOut" class="lightbox-btn" type="button">缩小</button>
+        <button id="lbZoomIn" class="lightbox-btn" type="button">放大</button>
+        <button id="lbZoomReset" class="lightbox-btn" type="button">1:1</button>
+        <button id="lbCloseTop" class="lightbox-btn" type="button">关闭</button>
+      </div>
+    </div>
+    <div id="lightboxStage" class="lightbox-stage">
+      <button id="lbPrev" class="lightbox-nav left" type="button" aria-label="上一张">&#8249;</button>
+      <img id="lightboxImage" class="lightbox-image" alt="原图浏览" />
+      <button id="lbNext" class="lightbox-nav right" type="button" aria-label="下一张">&#8250;</button>
+    </div>
+    <div id="lightboxFooter" class="lightbox-footer">使用键盘 ←/→ 切换，滚轮缩放，Esc 关闭</div>
+  </div>
+
+  <script>
+    const state = {
+      token: localStorage.getItem("photo_admin_token") || "",
+      nextPage: 1,
+      pageSize: 60,
+      loading: false,
+      hasMore: true,
+      groupMode: localStorage.getItem("photo_group_mode") || "none", // 分组方式：none/day/week/month/year
+      loadedPhotos: [], // 已加载的照片数据（按时间倒序）
+      loadedPhotoIds: new Set(), // 已加载照片 ID 去重集合
+      galleryItems: [], // 图片墙已加载的图片列表
+      currentSlideIndex: -1, // 当前灯箱索引
+      lightboxZoom: 1 // 当前缩放比例
+    };
+
+    const loginCard = document.getElementById("loginCard");
+    const mainCard = document.getElementById("mainCard");
+    const photosCard = document.getElementById("photosCard");
+    const statusEl = document.getElementById("status");
+    const currentUserEl = document.getElementById("currentUser");
+    const expireTextEl = document.getElementById("expireText");
+    const heicHintEl = document.getElementById("heicHint");
+    const groupByEl = document.getElementById("groupBy");
+    const photoGrid = document.getElementById("photoGrid");
+    const pageText = document.getElementById("pageText");
+    const infiniteSentinel = document.getElementById("infiniteSentinel");
+    const lightboxEl = document.getElementById("lightbox");
+    const lightboxTitleEl = document.getElementById("lightboxTitle");
+    const lightboxImageEl = document.getElementById("lightboxImage");
+    const lightboxFooterEl = document.getElementById("lightboxFooter");
+    const lightboxStageEl = document.getElementById("lightboxStage");
+    const lbPrevTopEl = document.getElementById("lbPrevTop");
+    const lbNextTopEl = document.getElementById("lbNextTop");
+    const lbPrevEl = document.getElementById("lbPrev");
+    const lbNextEl = document.getElementById("lbNext");
+    const lbZoomOutEl = document.getElementById("lbZoomOut");
+    const lbZoomInEl = document.getElementById("lbZoomIn");
+    const lbZoomResetEl = document.getElementById("lbZoomReset");
+    const lbCloseTopEl = document.getElementById("lbCloseTop");
+    let observer = null;
+    const validGroupModes = new Set(["none", "day", "week", "month", "year"]);
+    if (!validGroupModes.has(state.groupMode)) {
+      state.groupMode = "none";
+    }
+    groupByEl.value = state.groupMode;
+
+    function setStatus(text, isError = false) {
+      statusEl.textContent = text;
+      statusEl.style.color = isError ? "#b91c1c" : "#0369a1";
+    }
+
+    function authHeaders() {
+      return state.token ? { "Authorization": `Bearer ${state.token}` } : {};
+    }
+
+    async function requestJson(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {}, authHeaders());
+      const resp = await fetch(url, Object.assign({}, options, { headers }));
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(text || `HTTP ${resp.status}`);
+      }
+      return resp.json();
+    }
+
+    function switchLogin(loggedIn) {
+      loginCard.classList.toggle("hidden", loggedIn);
+      mainCard.classList.toggle("hidden", !loggedIn);
+      photosCard.classList.toggle("hidden", !loggedIn);
+    }
+
+    function formatTime(ts) {
+      const d = new Date(ts * 1000);
+      return d.toLocaleString();
+    }
+
+    function groupModeLabel(mode) {
+      switch (mode) {
+        case "day":
+          return "按天";
+        case "week":
+          return "按周";
+        case "month":
+          return "按月";
+        case "year":
+          return "按年";
+        default:
+          return "不分组";
+      }
+    }
+
+    function escapeHtml(text) {
+      return String(text)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll("\"", "&quot;")
+        .replaceAll("'", "&#39;");
+    }
+
+    function probeImageRatio(imageUrl, timeoutMs = 3000) {
+      return new Promise((resolve) => {
+        const probe = new Image();
+        let finished = false;
+        const done = (w, h) => {
+          if (finished) return;
+          finished = true;
+          resolve({
+            width: Number.isFinite(w) && w > 0 ? w : 4,
+            height: Number.isFinite(h) && h > 0 ? h : 3
+          });
+        };
+
+        const timer = setTimeout(() => done(4, 3), timeoutMs);
+        probe.onload = () => {
+          clearTimeout(timer);
+          done(probe.naturalWidth, probe.naturalHeight);
+        };
+        probe.onerror = () => {
+          clearTimeout(timer);
+          done(4, 3);
+        };
+        probe.src = imageUrl;
+      });
+    }
+
+    async function resolveLayoutItems(items) {
+      const results = [];
+      const concurrency = 8;
+      for (let i = 0; i < items.length; i += concurrency) {
+        const batch = items.slice(i, i + concurrency);
+        const batchResults = await Promise.all(batch.map(async (item) => {
+          const imageUrl = `/api/v1/admin/preview?path=${encodeURIComponent(item.path)}&token=${encodeURIComponent(state.token)}`;
+          const rawUrl = `/api/v1/admin/raw?path=${encodeURIComponent(item.path)}&token=${encodeURIComponent(state.token)}`;
+          const ratio = await probeImageRatio(imageUrl);
+          return {
+            item,
+            imageUrl,
+            rawUrl,
+            ratioCss: `${ratio.width} / ${ratio.height}`
+          };
+        }));
+        results.push(...batchResults);
+      }
+      return results;
+    }
+
+    function setWallGrouped(grouped) {
+      photoGrid.classList.toggle("grouped", grouped);
+      photoGrid.classList.toggle("masonry-grid", !grouped);
+    }
+
+    function pad2(v) {
+      return String(v).padStart(2, "0");
+    }
+
+    function formatMonthDay(date) {
+      return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+    }
+
+    function getWeekMeta(date) {
+      const base = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+      const day = base.getDay() || 7;
+      const monday = new Date(base);
+      monday.setDate(base.getDate() - day + 1);
+      const sunday = new Date(monday);
+      sunday.setDate(monday.getDate() + 6);
+
+      const thursday = new Date(monday);
+      thursday.setDate(monday.getDate() + 3);
+      const weekYear = thursday.getFullYear();
+
+      const firstThursday = new Date(weekYear, 0, 4);
+      const firstDay = firstThursday.getDay() || 7;
+      const firstMonday = new Date(firstThursday);
+      firstMonday.setDate(firstThursday.getDate() - firstDay + 1);
+
+      const week = Math.floor((monday - firstMonday) / 604800000) + 1;
+      return {
+        key: `week-${weekYear}-${pad2(week)}`,
+        label: `${weekYear}年第${week}周 (${formatMonthDay(monday)} ~ ${formatMonthDay(sunday)})`
+      };
+    }
+
+    function getGroupMeta(item) {
+      const date = new Date(item.modified_ts * 1000);
+      const y = date.getFullYear();
+      const m = pad2(date.getMonth() + 1);
+      const d = pad2(date.getDate());
+      switch (state.groupMode) {
+        case "day":
+          return { key: `day-${y}-${m}-${d}`, label: `${y}年${m}月${d}日` };
+        case "week":
+          return getWeekMeta(date);
+        case "month":
+          return { key: `month-${y}-${m}`, label: `${y}年${m}月` };
+        case "year":
+          return { key: `year-${y}`, label: `${y}年` };
+        default:
+          return { key: "all", label: "全部照片" };
+      }
+    }
+
+    function groupItemsByMode(items) {
+      const groups = new Map();
+      for (const item of items) {
+        const meta = getGroupMeta(item);
+        if (!groups.has(meta.key)) {
+          groups.set(meta.key, { key: meta.key, label: meta.label, items: [] });
+        }
+        groups.get(meta.key).items.push(item);
+      }
+      return Array.from(groups.values());
+    }
+
+    function appendLoadedPhotos(items) {
+      const added = [];
+      for (const item of (items || [])) {
+        const id = Number(item.id);
+        if (state.loadedPhotoIds.has(id)) {
+          continue;
+        }
+        state.loadedPhotoIds.add(id);
+        state.loadedPhotos.push(item);
+        added.push(item);
+      }
+      return added;
+    }
+
+    function ensureGroupSection(groupKey, label) {
+      let section = photoGrid.querySelector(`section[data-group-key="${groupKey}"]`);
+      if (section) {
+        return section.querySelector(".photo-group-grid");
+      }
+
+      const safeLabel = escapeHtml(label);
+      const html = `
+        <section class="photo-group" data-group-key="${groupKey}">
+          <div class="photo-group-head">
+            <h3 class="photo-group-title">${safeLabel}</h3>
+            <span class="muted photo-group-count">0 张</span>
+          </div>
+          <div class="photo-group-grid masonry-grid"></div>
+        </section>
+      `;
+      photoGrid.insertAdjacentHTML("beforeend", html);
+      section = photoGrid.querySelector(`section[data-group-key="${groupKey}"]`);
+      return section.querySelector(".photo-group-grid");
+    }
+
+    function updateGroupCount(groupGridEl) {
+      const section = groupGridEl.closest(".photo-group");
+      if (!section) {
+        return;
+      }
+      const count = groupGridEl.querySelectorAll("article.photo-item").length;
+      const countEl = section.querySelector(".photo-group-count");
+      if (countEl) {
+        countEl.textContent = `${count} 张`;
+      }
+    }
+
+    async function renderItemsIntoGrid(gridEl, items, appendMode = true) {
+      if (!items || items.length === 0) {
+        return;
+      }
+
+      const exists = new Set(Array.from(gridEl.querySelectorAll("article.photo-item"))
+        .map((el) => el.dataset.id));
+      const newItems = items.filter((item) => !exists.has(String(item.id)));
+      if (newItems.length === 0) {
+        return;
+      }
+
+      const layoutItems = await resolveLayoutItems(newItems);
+      const html = layoutItems.map(({ item, imageUrl, rawUrl, ratioCss }) => {
+        const safeName = escapeHtml(item.file_name);
+        return `
+          <article class="photo-item" data-id="${item.id}" data-name="${safeName}" data-raw="${rawUrl}" data-preview="${imageUrl}">
+            <div class="photo-media" style="aspect-ratio:${ratioCss};">
+              <img src="${imageUrl}" alt="${safeName}" loading="lazy" decoding="async" onload="this.closest('.photo-item')?.classList.add('ready')" onerror="this.onerror=null;this.src='${rawUrl}'" />
+            </div>
+            <div class="photo-meta">
+              <div><strong>${safeName}</strong></div>
+              <div>大小: ${item.file_size} bytes</div>
+              <div>修改: ${formatTime(item.modified_ts)}</div>
+              <div><button class="meta-btn" data-action="open-lightbox" data-id="${item.id}" type="button">查看大图</button></div>
+            </div>
+          </article>
+        `;
+      }).join("");
+
+      if (!appendMode) {
+        gridEl.innerHTML = html;
+      } else {
+        gridEl.insertAdjacentHTML("beforeend", html);
+      }
+    }
+
+    async function appendPhotosToWall(addedItems) {
+      if (!addedItems || addedItems.length === 0) {
+        return;
+      }
+
+      if (photoGrid.classList.contains("empty")) {
+        photoGrid.classList.remove("empty");
+        photoGrid.innerHTML = "";
+      }
+
+      if (state.groupMode === "none") {
+        setWallGrouped(false);
+        await renderItemsIntoGrid(photoGrid, addedItems, true);
+      } else {
+        setWallGrouped(true);
+        const groups = groupItemsByMode(addedItems);
+        for (const group of groups) {
+          const groupGrid = ensureGroupSection(group.key, group.label);
+          await renderItemsIntoGrid(groupGrid, group.items, true);
+          updateGroupCount(groupGrid);
+        }
+      }
+      syncGalleryFromGrid();
+    }
+
+    async function rerenderWallFromLoaded() {
+      photoGrid.classList.remove("empty");
+      photoGrid.innerHTML = "";
+
+      if (state.loadedPhotos.length === 0) {
+        setWallGrouped(false);
+        photoGrid.classList.add("empty");
+        photoGrid.innerHTML = '<div class="empty-note">当前页没有数据</div>';
+        syncGalleryFromGrid();
+        return;
+      }
+
+      if (state.groupMode === "none") {
+        setWallGrouped(false);
+        await renderItemsIntoGrid(photoGrid, state.loadedPhotos, true);
+      } else {
+        setWallGrouped(true);
+        const groups = groupItemsByMode(state.loadedPhotos);
+        for (const group of groups) {
+          const groupGrid = ensureGroupSection(group.key, group.label);
+          await renderItemsIntoGrid(groupGrid, group.items, true);
+          updateGroupCount(groupGrid);
+        }
+      }
+      syncGalleryFromGrid();
+    }
+
+    function syncGalleryFromGrid() {
+      const cards = Array.from(photoGrid.querySelectorAll("article.photo-item"));
+      state.galleryItems = cards.map((card) => ({
+        id: Number(card.dataset.id),
+        name: card.dataset.name || "未命名图片",
+        rawUrl: card.dataset.raw || "",
+        previewUrl: card.dataset.preview || ""
+      }));
+    }
+
+    function applyLightboxZoom() {
+      lightboxImageEl.style.transform = `scale(${state.lightboxZoom})`;
+      lightboxImageEl.classList.toggle("zoomed", state.lightboxZoom > 1.01);
+    }
+
+    function setLightboxZoom(nextZoom) {
+      const clamped = Math.max(0.2, Math.min(6, nextZoom));
+      state.lightboxZoom = clamped;
+      applyLightboxZoom();
+    }
+
+    function updateLightbox() {
+      const total = state.galleryItems.length;
+      if (state.currentSlideIndex < 0 || state.currentSlideIndex >= total) {
+        return;
+      }
+      const slide = state.galleryItems[state.currentSlideIndex];
+      lightboxImageEl.src = slide.rawUrl || slide.previewUrl;
+      lightboxImageEl.alt = slide.name;
+      lightboxTitleEl.textContent = `${state.currentSlideIndex + 1}/${total} ${slide.name}`;
+      lightboxFooterEl.textContent = "使用键盘 ←/→ 切换，滚轮缩放，Esc 关闭";
+      applyLightboxZoom();
+    }
+
+    function openLightboxById(id) {
+      if (!Number.isFinite(id)) {
+        return;
+      }
+      syncGalleryFromGrid();
+      const index = state.galleryItems.findIndex((v) => v.id === id);
+      if (index < 0) {
+        return;
+      }
+      state.currentSlideIndex = index;
+      state.lightboxZoom = 1;
+      lightboxEl.classList.remove("hidden");
+      lightboxEl.setAttribute("aria-hidden", "false");
+      document.body.style.overflow = "hidden";
+      updateLightbox();
+    }
+
+    function closeLightbox() {
+      lightboxEl.classList.add("hidden");
+      lightboxEl.setAttribute("aria-hidden", "true");
+      lightboxImageEl.src = "";
+      state.currentSlideIndex = -1;
+      state.lightboxZoom = 1;
+      document.body.style.overflow = "";
+    }
+
+    function stepLightbox(delta) {
+      const total = state.galleryItems.length;
+      if (total <= 0) {
+        return;
+      }
+      const next = (state.currentSlideIndex + delta + total) % total;
+      state.currentSlideIndex = next;
+      state.lightboxZoom = 1;
+      updateLightbox();
+    }
+
+    async function loadMe() {
+      const data = await requestJson("/api/v1/admin/me");
+      currentUserEl.textContent = `当前用户: ${data.username}`;
+      expireTextEl.textContent = `会话到期: ${formatTime(data.expires_at)}`;
+    }
+
+    async function loadHeicToolHint() {
+      try {
+        const data = await requestJson("/api/v1/admin/heic-tools");
+        if (data.available) {
+          heicHintEl.textContent = `HEIC 转码工具: ${data.tools.join(", ")}`;
+          heicHintEl.style.color = "#166534";
+        } else {
+          heicHintEl.textContent = "HEIC 转码工具未安装（magick/convert/ffmpeg/heif-convert/vipsthumbnail），Web 预览可能失败。";
+          heicHintEl.style.color = "#b45309";
+        }
+      } catch (e) {
+        heicHintEl.textContent = `HEIC 能力检测失败: ${e.message}`;
+        heicHintEl.style.color = "#b91c1c";
+      }
+    }
+
+    function resetWall() {
+      state.nextPage = 1;
+      state.hasMore = true;
+      state.loading = false;
+      state.loadedPhotos = [];
+      state.loadedPhotoIds.clear();
+      state.galleryItems = [];
+      setWallGrouped(false);
+      photoGrid.classList.remove("empty", "grouped");
+      photoGrid.classList.add("masonry-grid");
+      photoGrid.innerHTML = "";
+      pageText.textContent = "准备加载...";
+      infiniteSentinel.textContent = "下滑自动加载更多";
+      closeLightbox();
+    }
+
+    async function loadNextPage() {
+      if (state.loading || !state.hasMore || !state.token) {
+        return;
+      }
+      state.loading = true;
+      const currentPage = state.nextPage;
+      setStatus(`正在加载第 ${currentPage} 页图片...`);
+      try {
+        const data = await requestJson(`/api/v1/admin/photos?page=${currentPage}&page_size=${state.pageSize}`);
+        const added = appendLoadedPhotos(data.items);
+        if (added.length === 0 && data.items.length === 0 && currentPage === 1) {
+          photoGrid.classList.add("empty");
+          photoGrid.innerHTML = '<div class="empty-note">当前页没有数据</div>';
+        } else if (added.length > 0) {
+          setStatus(`正在计算第 ${currentPage} 页布局...`);
+          await appendPhotosToWall(added);
+        }
+        pageText.textContent = `已加载到第 ${currentPage} 页`;
+        setStatus(`本页加载: ${data.items.length} 张`);
+
+        if (data.items.length < state.pageSize) {
+          state.hasMore = false;
+          infiniteSentinel.textContent = "已加载全部图片";
+        } else {
+          state.nextPage += 1;
+        }
+      } finally {
+        state.loading = false;
+      }
+    }
+
+    function initInfiniteScroll() {
+      if (observer) {
+        observer.disconnect();
+      }
+      observer = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            loadNextPage().catch((e) => {
+              setStatus(`自动加载失败: ${e.message}`, true);
+            });
+          }
+        }
+      }, { root: null, rootMargin: "240px", threshold: 0.01 });
+      observer.observe(infiniteSentinel);
+    }
+
+    async function doLogin() {
+      const username = document.getElementById("username").value.trim();
+      const password = document.getElementById("password").value;
+
+      const data = await requestJson("/api/v1/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password })
+      });
+
+      state.token = data.token;
+      localStorage.setItem("photo_admin_token", state.token);
+
+      switchLogin(true);
+      await loadMe();
+      await loadHeicToolHint();
+      resetWall();
+      await loadNextPage();
+    }
+
+    async function doScan() {
+      const rootPath = document.getElementById("rootPath").value.trim();
+      setStatus("正在扫描目录，请稍候...");
+
+      const data = await requestJson("/api/v1/admin/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ root_path: rootPath || null })
+      });
+
+      setStatus(`扫描完成: 文件 ${data.scanned_files}，图片 ${data.image_files}`);
+      resetWall();
+      await loadNextPage();
+    }
+
+    function doLogout() {
+      state.token = "";
+      state.nextPage = 1;
+      state.hasMore = false;
+      state.loading = false;
+      state.loadedPhotos = [];
+      state.loadedPhotoIds.clear();
+      state.galleryItems = [];
+      localStorage.removeItem("photo_admin_token");
+      switchLogin(false);
+      photoGrid.innerHTML = "";
+      heicHintEl.textContent = "";
+      closeLightbox();
+      setStatus("已退出登录");
+    }
+
+    document.getElementById("loginBtn").addEventListener("click", async () => {
+      try {
+        await doLogin();
+      } catch (e) {
+        setStatus(`登录失败: ${e.message}`, true);
+      }
+    });
+
+    document.getElementById("scanBtn").addEventListener("click", async () => {
+      try {
+        await doScan();
+      } catch (e) {
+        setStatus(`扫描失败: ${e.message}`, true);
+      }
+    });
+
+    document.getElementById("refreshBtn").addEventListener("click", async () => {
+      try {
+        resetWall();
+        await loadNextPage();
+      } catch (e) {
+        setStatus(`刷新失败: ${e.message}`, true);
+      }
+    });
+
+    groupByEl.addEventListener("change", async () => {
+      const nextMode = groupByEl.value;
+      if (!validGroupModes.has(nextMode)) {
+        return;
+      }
+      state.groupMode = nextMode;
+      localStorage.setItem("photo_group_mode", state.groupMode);
+      if (!state.token) {
+        return;
+      }
+      try {
+        setStatus(`正在切换分组：${groupModeLabel(state.groupMode)}...`);
+        await rerenderWallFromLoaded();
+        setStatus(`分组已切换为：${groupModeLabel(state.groupMode)}`);
+      } catch (e) {
+        setStatus(`分组切换失败: ${e.message}`, true);
+      }
+    });
+
+    document.getElementById("logoutBtn").addEventListener("click", doLogout);
+
+    photoGrid.addEventListener("click", (event) => {
+      const actionBtn = event.target.closest("[data-action='open-lightbox']");
+      if (actionBtn) {
+        openLightboxById(Number(actionBtn.dataset.id));
+        return;
+      }
+      const media = event.target.closest(".photo-media");
+      if (!media) {
+        return;
+      }
+      const card = media.closest("article.photo-item");
+      if (!card) {
+        return;
+      }
+      openLightboxById(Number(card.dataset.id));
+    });
+
+    lbPrevTopEl.addEventListener("click", () => stepLightbox(-1));
+    lbNextTopEl.addEventListener("click", () => stepLightbox(1));
+    lbPrevEl.addEventListener("click", () => stepLightbox(-1));
+    lbNextEl.addEventListener("click", () => stepLightbox(1));
+    lbCloseTopEl.addEventListener("click", closeLightbox);
+    lbZoomInEl.addEventListener("click", () => setLightboxZoom(state.lightboxZoom * 1.2));
+    lbZoomOutEl.addEventListener("click", () => setLightboxZoom(state.lightboxZoom / 1.2));
+    lbZoomResetEl.addEventListener("click", () => setLightboxZoom(1));
+
+    lightboxEl.addEventListener("click", (event) => {
+      if (event.target === lightboxEl) {
+        closeLightbox();
+      }
+    });
+
+    lightboxStageEl.addEventListener("wheel", (event) => {
+      if (lightboxEl.classList.contains("hidden")) {
+        return;
+      }
+      event.preventDefault();
+      const factor = event.deltaY < 0 ? 1.12 : 0.88;
+      setLightboxZoom(state.lightboxZoom * factor);
+    }, { passive: false });
+
+    lightboxImageEl.addEventListener("dblclick", () => {
+      if (state.lightboxZoom > 1.05) {
+        setLightboxZoom(1);
+      } else {
+        setLightboxZoom(2);
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (lightboxEl.classList.contains("hidden")) {
+        return;
+      }
+      if (event.key === "Escape") {
+        closeLightbox();
+      } else if (event.key === "ArrowLeft") {
+        stepLightbox(-1);
+      } else if (event.key === "ArrowRight") {
+        stepLightbox(1);
+      } else if (event.key === "+" || event.key === "=") {
+        setLightboxZoom(state.lightboxZoom * 1.2);
+      } else if (event.key === "-") {
+        setLightboxZoom(state.lightboxZoom / 1.2);
+      } else if (event.key === "0") {
+        setLightboxZoom(1);
+      }
+    });
+
+    window.addEventListener("load", async () => {
+      initInfiniteScroll();
+      if (!state.token) {
+        switchLogin(false);
+        return;
+      }
+
+      try {
+        switchLogin(true);
+        await loadMe();
+        await loadHeicToolHint();
+        resetWall();
+        await loadNextPage();
+      } catch (_) {
+        doLogout();
+      }
+    });
+  </script>
+</body>
+</html>

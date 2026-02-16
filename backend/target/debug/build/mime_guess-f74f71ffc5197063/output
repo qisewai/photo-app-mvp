@@ -1,0 +1,1 @@
+cargo:rustc-env=MIME_TYPES_GENERATED_PATH=/home/ning/photo-app-mvp/backend/target/debug/build/mime_guess-f74f71ffc5197063/out/mime_types_generated.rs
