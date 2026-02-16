@@ -1,20 +1,25 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use rusqlite::{params, Connection};
+use rand::rngs::OsRng;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
@@ -22,24 +27,35 @@ use walkdir::WalkDir;
 
 // 由 build.rs 生成的函数：按相对路径读取内嵌的 Web 资源
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
 const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
+const MIN_SCAN_INTERVAL_SECS: i64 = 60;
+const MAX_SCAN_INTERVAL_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone)]
 struct AppState {
     db_path: PathBuf,                                    // SQLite 数据库文件路径
-    default_root: PathBuf,                               // 默认扫描根目录
     preview_cache_dir: PathBuf,                          // 预览图缓存目录
     preview_workers: Arc<Semaphore>,                     // 预览任务并发闸门
-    admin_username: String,                              // 管理后台用户名
-    admin_password: String,                              // 管理后台密码
-    sessions: Arc<RwLock<HashMap<String, SessionInfo>>>, // token 到会话信息的映射
-    token_seq: Arc<AtomicU64>,                           // token 序号，用于生成唯一 token
+    sessions: Arc<RwLock<HashMap<String, SessionInfo>>>, // token 到会话信息映射
+    token_seq: Arc<AtomicU64>,                           // token 序号，保证唯一
+    public_user_id: i64,                                 // 兼容 /api/v1/* 的公共用户 ID
+    scan_tick_secs: u64,                                 // 定时扫描轮询间隔（秒）
+    scan_runtime: Arc<Mutex<ScanRuntime>>,               // 扫描任务运行时状态
 }
 
 #[derive(Clone)]
 struct SessionInfo {
+    user_id: i64,     // 登录用户 ID
     username: String, // 登录用户名
+    is_admin: bool,   // 是否管理员
     expires_at: i64,  // 过期时间（秒级时间戳）
+}
+
+#[derive(Clone)]
+struct RootScanTarget {
+    root_id: Option<i64>, // 目录记录 ID，临时扫描为 None
+    root_path: PathBuf,   // 目录绝对路径
 }
 
 #[derive(Serialize)]
@@ -141,7 +157,9 @@ struct AdminLoginResponse {
 
 #[derive(Serialize)]
 struct AdminMeResponse {
+    user_id: i64,
     username: String,
+    is_admin: bool,
     expires_at: i64,
 }
 
@@ -151,10 +169,123 @@ struct HeicToolStatusResponse {
     tools: Vec<String>,
 }
 
+#[derive(Serialize)]
+struct RootItem {
+    id: i64,
+    root_path: String,
+    enabled: bool,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RootCreateRequest {
+    root_path: String,
+}
+
+#[derive(Serialize)]
+struct ScanSettingResponse {
+    enabled: bool,
+    interval_secs: i64,
+    next_scan_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanSettingUpdateRequest {
+    enabled: Option<bool>,
+    interval_secs: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct UserItem {
+    id: i64,
+    username: String,
+    is_admin: bool,
+    auto_scan_enabled: bool,
+    scan_interval_secs: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserCreateRequest {
+    username: String,
+    password: String,
+    is_admin: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PasswordUpdateRequest {
+    password: String,
+}
+
+#[derive(Clone, Copy)]
+enum ScanJobTrigger {
+    Manual, // 手动触发
+    Auto,   // 定时触发
+}
+
+impl ScanJobTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            ScanJobTrigger::Manual => "manual",
+            ScanJobTrigger::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct ScanJobItem {
+    job_id: String,                // 任务 ID
+    user_id: i64,                  // 任务所属用户
+    trigger: String,               // 触发方式（manual/auto）
+    status: String,                // 任务状态（queued/running/success/failed）
+    root_path: Option<String>,     // 指定扫描目录，None 表示按用户目录扫描
+    queued_at: i64,                // 排队时间
+    started_at: Option<i64>,       // 开始时间
+    finished_at: Option<i64>,      // 结束时间
+    current_file: Option<String>,  // 当前扫描到的文件
+    scanned_files: usize,          // 已扫描文件数（含非图片）
+    image_files: usize,            // 已识别图片数
+    indexed_files: usize,          // 新增索引文件数
+    updated_files: usize,          // 更新索引文件数
+    removed_files: usize,          // 删除索引文件数
+    deduped_files: usize,          // 去重跳过文件数
+    error_message: Option<String>, // 失败错误信息
+}
+
+#[derive(Default)]
+struct ScanRuntime {
+    jobs: HashMap<String, ScanJobItem>, // 所有任务快照
+    running_users: HashSet<i64>,        // 当前正在扫描的用户集合
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanJobListQuery {
+    limit: Option<u32>,
+}
+
+#[derive(Clone)]
+struct ScanProgressSnapshot {
+    current_file: Option<String>, // 当前扫描文件
+    scanned_files: usize,         // 已扫描文件数
+    image_files: usize,           // 已识别图片数
+    indexed_files: usize,         // 新增索引文件数
+    updated_files: usize,         // 更新索引文件数
+    removed_files: usize,         // 删除索引文件数
+    deduped_files: usize,         // 去重跳过文件数
+}
+
+#[derive(Clone, Default)]
+struct ScanExecutionStats {
+    scanned_files: usize, // 扫描文件总数
+    image_files: usize,   // 图片文件总数
+    indexed_files: usize, // 新增索引文件数
+    updated_files: usize, // 更新索引文件数
+    removed_files: usize, // 删除索引文件数
+    deduped_files: usize, // 去重跳过文件数
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let db_path = std::env::var("PHOTO_DB_PATH").unwrap_or_else(|_| "./photo.db".to_string());
-    let default_root = std::env::var("PHOTO_ROOT_DIR").unwrap_or_else(|_| "./data".to_string());
     let preview_cache_dir =
         std::env::var("PHOTO_PREVIEW_CACHE_DIR").unwrap_or_else(|_| "./preview_cache".to_string());
     let preview_concurrency = std::env::var("PHOTO_PREVIEW_CONCURRENCY")
@@ -167,23 +298,57 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(4)
         });
     let bind_addr = std::env::var("PHOTO_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
+
+    let default_root = std::env::var("PHOTO_ROOT_DIR").unwrap_or_else(|_| "./data".to_string());
     let admin_username = std::env::var("PHOTO_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
     let admin_password =
         std::env::var("PHOTO_ADMIN_PASS").unwrap_or_else(|_| "admin123".to_string());
+    let public_username =
+        std::env::var("PHOTO_PUBLIC_USER").unwrap_or_else(|_| "public".to_string());
+    let public_password =
+        std::env::var("PHOTO_PUBLIC_PASS").unwrap_or_else(|_| "public123".to_string());
+
+    let scan_tick_secs = std::env::var("PHOTO_SCAN_TICK_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(30);
+    let default_scan_interval_secs = std::env::var("PHOTO_SCAN_DEFAULT_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(900)
+        .clamp(MIN_SCAN_INTERVAL_SECS, MAX_SCAN_INTERVAL_SECS);
+
+    let db_path_buf = PathBuf::from(db_path);
+    init_db(&db_path_buf)?;
+
+    let bootstrap = ensure_bootstrap_users(
+        &db_path_buf,
+        &admin_username,
+        &admin_password,
+        &public_username,
+        &public_password,
+        &default_root,
+        default_scan_interval_secs,
+    )?;
+
+    std::fs::create_dir_all(&preview_cache_dir)?;
 
     let state = AppState {
-        db_path: PathBuf::from(db_path),
-        default_root: PathBuf::from(default_root),
+        db_path: db_path_buf,
         preview_cache_dir: PathBuf::from(preview_cache_dir),
         preview_workers: Arc::new(Semaphore::new(preview_concurrency)),
-        admin_username,
-        admin_password,
         sessions: Arc::new(RwLock::new(HashMap::new())),
         token_seq: Arc::new(AtomicU64::new(1)),
+        public_user_id: bootstrap.public_user_id,
+        scan_tick_secs,
+        scan_runtime: Arc::new(Mutex::new(ScanRuntime::default())),
     };
 
-    init_db(&state.db_path)?;
-    std::fs::create_dir_all(&state.preview_cache_dir)?;
+    let scheduler_state = state.clone();
+    tokio::spawn(async move {
+        auto_scan_loop(scheduler_state).await;
+    });
 
     let app = Router::new()
         .route("/", get(admin_index))
@@ -199,9 +364,28 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/admin/me", get(admin_me))
         .route("/api/v1/admin/heic-tools", get(admin_heic_tools))
         .route("/api/v1/admin/scan", post(admin_scan_photos))
+        .route("/api/v1/admin/scan-jobs", get(admin_list_scan_jobs))
+        .route("/api/v1/admin/scan-jobs/:id", get(admin_get_scan_job))
         .route("/api/v1/admin/photos", get(admin_list_photos))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
+        .route(
+            "/api/v1/admin/roots",
+            get(admin_list_roots).post(admin_add_root),
+        )
+        .route("/api/v1/admin/roots/:id", delete(admin_delete_root))
+        .route(
+            "/api/v1/admin/scan-settings",
+            get(admin_get_scan_settings).put(admin_update_scan_settings),
+        )
+        .route(
+            "/api/v1/admin/users",
+            get(admin_list_users).post(admin_create_user),
+        )
+        .route(
+            "/api/v1/admin/users/:id/password",
+            put(admin_update_user_password),
+        )
         .with_state(state)
         .layer(
             CorsLayer::new()
@@ -224,6 +408,77 @@ async fn main() -> anyhow::Result<()> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     println!("shutdown signal received");
+}
+
+async fn auto_scan_loop(state: AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(state.scan_tick_secs)).await;
+
+        let due_users = match claim_due_scan_users(state.db_path.clone()).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("定时扫描获取任务失败: {error}");
+                continue;
+            }
+        };
+
+        for user_id in due_users {
+            if let Err(error) =
+                start_scan_job_for_user(&state, user_id, None, ScanJobTrigger::Auto).await
+            {
+                if error.0 != StatusCode::CONFLICT {
+                    eprintln!("定时扫描用户 {user_id} 失败: {}", error.1);
+                }
+            }
+        }
+    }
+}
+
+async fn claim_due_scan_users(db_path: PathBuf) -> Result<Vec<i64>, String> {
+    tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path).map_err(|e| e.to_string())?;
+        let now = now_ts();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, scan_interval_secs
+                 FROM users
+                 WHERE auto_scan_enabled = 1
+                   AND next_scan_at <= ?1
+                   AND EXISTS(
+                     SELECT 1 FROM user_roots r
+                     WHERE r.user_id = users.id AND r.enabled = 1
+                   )",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map(params![now], |row| {
+                let user_id: i64 = row.get(0)?;
+                let interval: i64 = row.get(1)?;
+                Ok((user_id, interval))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut user_ids = Vec::new();
+        for row in rows {
+            let (user_id, interval) = row.map_err(|e| e.to_string())?;
+            let next_scan_at = now + interval.clamp(MIN_SCAN_INTERVAL_SECS, MAX_SCAN_INTERVAL_SECS);
+            tx.execute(
+                "UPDATE users SET next_scan_at = ?1 WHERE id = ?2",
+                params![next_scan_at, user_id],
+            )
+            .map_err(|e| e.to_string())?;
+            user_ids.push(user_id);
+        }
+        drop(stmt);
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok::<Vec<i64>, String>(user_ids)
+    })
+    .await
+    .map_err(|e| format!("定时任务线程失败: {e}"))?
 }
 
 async fn admin_index() -> Response {
@@ -283,7 +538,7 @@ async fn scan_photos(
     State(state): State<AppState>,
     Json(req): Json<ScanRequest>,
 ) -> Result<Json<ScanResponse>, (StatusCode, String)> {
-    let result = scan_photos_core(&state, req).await?;
+    let result = run_scan_for_user(&state, state.public_user_id, req.root_path).await?;
     Ok(Json(result))
 }
 
@@ -291,7 +546,7 @@ async fn list_photos(
     State(state): State<AppState>,
     Query(query): Query<PhotoListQuery>,
 ) -> Result<Json<PhotoListResponse>, (StatusCode, String)> {
-    let result = list_photos_core(&state, query).await?;
+    let result = list_photos_core(&state, state.public_user_id, query).await?;
     Ok(Json(result))
 }
 
@@ -300,25 +555,74 @@ async fn get_raw_photo(
     headers: HeaderMap,
     Query(query): Query<RawPhotoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    read_raw_photo(&state, &headers, &query.path).await
+    read_raw_photo(&state, state.public_user_id, &headers, &query.path).await
 }
 
 async fn admin_login(
     State(state): State<AppState>,
     Json(req): Json<AdminLoginRequest>,
 ) -> Result<Json<AdminLoginResponse>, (StatusCode, String)> {
-    if req.username != state.admin_username || req.password != state.admin_password {
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "用户名不能为空".to_string()));
+    }
+
+    let db_path = state.db_path.clone();
+    let username_for_db = username.to_string();
+    let user = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, username, password_hash, is_admin
+             FROM users
+             WHERE username = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![username_for_db], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? == 1,
+                ))
+            })
+            .optional()?;
+        Ok::<Option<(i64, String, String, bool)>, anyhow::Error>(row)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("登录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询用户失败: {e}"),
+        )
+    })?
+    .ok_or((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()))?;
+
+    let pass_ok = verify_password(&req.password, &user.2).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("密码验证失败: {e}"),
+        )
+    })?;
+    if !pass_ok {
         return Err((StatusCode::UNAUTHORIZED, "用户名或密码错误".to_string()));
     }
 
     let expires_at = now_ts() + SESSION_TTL_SECS;
-    let token = generate_token(&state, &req.username);
+    let token = generate_token(&state, &user.1);
 
     let mut sessions = state.sessions.write().await;
     sessions.insert(
         token.clone(),
         SessionInfo {
-            username: req.username,
+            user_id: user.0,
+            username: user.1,
+            is_admin: user.3,
             expires_at,
         },
     );
@@ -330,10 +634,12 @@ async fn admin_me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<AdminMeResponse>, (StatusCode, String)> {
-    let (username, expires_at) = require_admin_with_expire(&headers, &state).await?;
+    let session = require_login(&headers, &state).await?;
     Ok(Json(AdminMeResponse {
-        username,
-        expires_at,
+        user_id: session.user_id,
+        username: session.username,
+        is_admin: session.is_admin,
+        expires_at: session.expires_at,
     }))
 }
 
@@ -341,7 +647,7 @@ async fn admin_heic_tools(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<HeicToolStatusResponse>, (StatusCode, String)> {
-    require_admin(&headers, &state).await?;
+    require_login(&headers, &state).await?;
     let tools = available_heic_tools();
     Ok(Json(HeicToolStatusResponse {
         available: !tools.is_empty(),
@@ -353,10 +659,56 @@ async fn admin_scan_photos(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<ScanRequest>,
-) -> Result<Json<ScanResponse>, (StatusCode, String)> {
-    require_admin(&headers, &state).await?;
-    let result = scan_photos_core(&state, req).await?;
-    Ok(Json(result))
+) -> Result<Json<ScanJobItem>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let job = start_scan_job_for_user(
+        &state,
+        session.user_id,
+        req.root_path,
+        ScanJobTrigger::Manual,
+    )
+    .await?;
+    Ok(Json(job))
+}
+
+async fn admin_list_scan_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ScanJobListQuery>,
+) -> Result<Json<Vec<ScanJobItem>>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100) as usize;
+
+    let jobs = with_scan_runtime(&state, |runtime| {
+        let mut rows = runtime
+            .jobs
+            .values()
+            .filter(|job| job.user_id == session.user_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        rows.sort_by(|a, b| b.queued_at.cmp(&a.queued_at));
+        rows.truncate(limit);
+        rows
+    });
+
+    Ok(Json(jobs))
+}
+
+async fn admin_get_scan_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ScanJobItem>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+
+    let item = with_scan_runtime(&state, |runtime| runtime.jobs.get(&id).cloned())
+        .ok_or((StatusCode::NOT_FOUND, "扫描任务不存在".to_string()))?;
+
+    if item.user_id != session.user_id {
+        return Err((StatusCode::FORBIDDEN, "无权访问该扫描任务".to_string()));
+    }
+
+    Ok(Json(item))
 }
 
 async fn admin_list_photos(
@@ -364,8 +716,8 @@ async fn admin_list_photos(
     headers: HeaderMap,
     Query(query): Query<PhotoListQuery>,
 ) -> Result<Json<PhotoListResponse>, (StatusCode, String)> {
-    require_admin(&headers, &state).await?;
-    let result = list_photos_core(&state, query).await?;
+    let session = require_login(&headers, &state).await?;
+    let result = list_photos_core(&state, session.user_id, query).await?;
     Ok(Json(result))
 }
 
@@ -374,16 +726,9 @@ async fn admin_get_raw_photo(
     headers: HeaderMap,
     Query(query): Query<AdminRawPhotoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    if let Some(token) = query.token {
-        validate_admin_token(&state, &token).await.ok_or((
-            StatusCode::UNAUTHORIZED,
-            "登录已过期，请重新登录".to_string(),
-        ))?;
-    } else {
-        require_admin(&headers, &state).await?;
-    }
-
-    read_raw_photo(&state, &headers, &query.path).await
+    let session =
+        require_login_with_optional_token(&headers, query.token.as_deref(), &state).await?;
+    read_raw_photo(&state, session.user_id, &headers, &query.path).await
 }
 
 async fn admin_get_preview_photo(
@@ -391,61 +736,720 @@ async fn admin_get_preview_photo(
     headers: HeaderMap,
     Query(query): Query<AdminPreviewPhotoQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    if let Some(token) = query.token {
-        validate_admin_token(&state, &token).await.ok_or((
-            StatusCode::UNAUTHORIZED,
-            "登录已过期，请重新登录".to_string(),
-        ))?;
-    } else {
-        require_admin(&headers, &state).await?;
-    }
-
+    let session =
+        require_login_with_optional_token(&headers, query.token.as_deref(), &state).await?;
     let size = PreviewSize::from_query(query.size.as_deref());
-    read_preview_photo(&state, &headers, &query.path, size).await
+    read_preview_photo(&state, session.user_id, &headers, &query.path, size).await
 }
 
-async fn scan_photos_core(
-    state: &AppState,
-    req: ScanRequest,
-) -> Result<ScanResponse, (StatusCode, String)> {
-    let root_path = req
-        .root_path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_root.clone());
+async fn admin_list_roots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<RootItem>>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
 
-    if !root_path.exists() {
-        return Err((
+    let items = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, root_path, enabled, updated_at
+             FROM user_roots
+             WHERE user_id = ?1
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![session.user_id], |row| {
+            Ok(RootItem {
+                id: row.get(0)?,
+                root_path: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? == 1,
+                updated_at: row.get(3)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok::<Vec<RootItem>, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询目录失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(items))
+}
+
+async fn admin_add_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RootCreateRequest>,
+) -> Result<Json<RootItem>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let trimmed = req.root_path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "目录不能为空".to_string()));
+    }
+
+    let canonical = PathBuf::from(trimmed).canonicalize().map_err(|e| {
+        (
             StatusCode::BAD_REQUEST,
-            format!("扫描目录不存在: {}", root_path.display()),
-        ));
+            format!("目录不存在或不可访问: {e}"),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err((StatusCode::BAD_REQUEST, "必须是目录路径".to_string()));
+    }
+
+    let canonical_text = canonical.to_string_lossy().to_string();
+    let db_path = state.db_path.clone();
+    let now = now_ts();
+
+    let item = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        conn.execute(
+            "INSERT INTO user_roots(user_id, root_path, enabled, created_at, updated_at)
+             VALUES(?1, ?2, 1, ?3, ?3)
+             ON CONFLICT(user_id, root_path)
+             DO UPDATE SET enabled = 1, updated_at = excluded.updated_at",
+            params![session.user_id, canonical_text, now],
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, root_path, enabled, updated_at
+             FROM user_roots
+             WHERE user_id = ?1 AND root_path = ?2",
+        )?;
+        let row = stmt.query_row(params![session.user_id, canonical_text], |row| {
+            Ok(RootItem {
+                id: row.get(0)?,
+                root_path: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? == 1,
+                updated_at: row.get(3)?,
+            })
+        })?;
+
+        Ok::<RootItem, anyhow::Error>(row)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("新增目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        let text = e.to_string();
+        if text.contains("UNIQUE") {
+            (StatusCode::CONFLICT, "目录已存在，请勿重复添加".to_string())
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("新增目录失败: {e}"),
+            )
+        }
+    })?;
+
+    Ok(Json(item))
+}
+
+async fn admin_delete_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+
+    let changed = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let now = now_ts();
+
+        let changed = conn.execute(
+            "UPDATE user_roots
+             SET enabled = 0, updated_at = ?1
+             WHERE id = ?2 AND user_id = ?3",
+            params![now, id, session.user_id],
+        )?;
+        Ok::<usize, anyhow::Error>(changed)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除目录失败: {e}"),
+        )
+    })?;
+
+    if changed == 0 {
+        return Err((StatusCode::NOT_FOUND, "目录不存在".to_string()));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_get_scan_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ScanSettingResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+
+    let row = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT auto_scan_enabled, scan_interval_secs, next_scan_at
+             FROM users
+             WHERE id = ?1",
+        )?;
+
+        let value = stmt.query_row(params![session.user_id], |row| {
+            Ok(ScanSettingResponse {
+                enabled: row.get::<_, i64>(0)? == 1,
+                interval_secs: row.get(1)?,
+                next_scan_at: row.get(2)?,
+            })
+        })?;
+
+        Ok::<ScanSettingResponse, anyhow::Error>(value)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取扫描设置任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取扫描设置失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(row))
+}
+
+async fn admin_update_scan_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScanSettingUpdateRequest>,
+) -> Result<Json<ScanSettingResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+
+    let updated = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let now = now_ts();
+
+        let mut stmt = conn.prepare(
+            "SELECT auto_scan_enabled, scan_interval_secs
+             FROM users
+             WHERE id = ?1",
+        )?;
+        let current = stmt.query_row(params![session.user_id], |row| {
+            Ok((row.get::<_, i64>(0)? == 1, row.get::<_, i64>(1)?))
+        })?;
+
+        let enabled = req.enabled.unwrap_or(current.0);
+        let interval_secs = req
+            .interval_secs
+            .unwrap_or(current.1)
+            .clamp(MIN_SCAN_INTERVAL_SECS, MAX_SCAN_INTERVAL_SECS);
+        let next_scan_at = if enabled { now } else { 0 };
+
+        conn.execute(
+            "UPDATE users
+             SET auto_scan_enabled = ?1,
+                 scan_interval_secs = ?2,
+                 next_scan_at = ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![
+                if enabled { 1 } else { 0 },
+                interval_secs,
+                next_scan_at,
+                now,
+                session.user_id
+            ],
+        )?;
+
+        Ok::<ScanSettingResponse, anyhow::Error>(ScanSettingResponse {
+            enabled,
+            interval_secs,
+            next_scan_at,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("更新扫描设置任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("更新扫描设置失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(updated))
+}
+
+async fn admin_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserItem>>, (StatusCode, String)> {
+    require_admin(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+
+    let users = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, username, is_admin, auto_scan_enabled, scan_interval_secs
+             FROM users
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(UserItem {
+                id: row.get(0)?,
+                username: row.get(1)?,
+                is_admin: row.get::<_, i64>(2)? == 1,
+                auto_scan_enabled: row.get::<_, i64>(3)? == 1,
+                scan_interval_secs: row.get(4)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok::<Vec<UserItem>, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询用户任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询用户失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(users))
+}
+
+async fn admin_create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UserCreateRequest>,
+) -> Result<Json<UserItem>, (StatusCode, String)> {
+    require_admin(&headers, &state).await?;
+
+    let username = req.username.trim();
+    if username.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "用户名不能为空".to_string()));
+    }
+    if req.password.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "密码不能为空".to_string()));
+    }
+
+    let password_hash = hash_password(&req.password).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("密码加密失败: {e}"),
+        )
+    })?;
+
+    let db_path = state.db_path.clone();
+    let now = now_ts();
+    let is_admin = req.is_admin.unwrap_or(false);
+    let username_text = username.to_string();
+
+    let user = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        conn.execute(
+            "INSERT INTO users(
+                username, password_hash, is_admin, auto_scan_enabled,
+                scan_interval_secs, next_scan_at, created_at, updated_at
+             ) VALUES(?1, ?2, ?3, 0, ?4, 0, ?5, ?5)",
+            params![
+                username_text,
+                password_hash,
+                if is_admin { 1 } else { 0 },
+                900,
+                now
+            ],
+        )?;
+
+        let id = conn.last_insert_rowid();
+        Ok::<UserItem, anyhow::Error>(UserItem {
+            id,
+            username: username_text,
+            is_admin,
+            auto_scan_enabled: false,
+            scan_interval_secs: 900,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("创建用户任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        let text = e.to_string();
+        if text.contains("UNIQUE") {
+            (StatusCode::CONFLICT, "用户名已存在".to_string())
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("创建用户失败: {e}"),
+            )
+        }
+    })?;
+
+    Ok(Json(user))
+}
+
+async fn admin_update_user_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<PasswordUpdateRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_admin(&headers, &state).await?;
+
+    if req.password.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "密码不能为空".to_string()));
+    }
+
+    let password_hash = hash_password(&req.password).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("密码加密失败: {e}"),
+        )
+    })?;
+
+    let db_path = state.db_path.clone();
+    let changed = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let now = now_ts();
+        let changed = conn.execute(
+            "UPDATE users
+             SET password_hash = ?1, updated_at = ?2
+             WHERE id = ?3",
+            params![password_hash, now, id],
+        )?;
+        Ok::<usize, anyhow::Error>(changed)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("更新密码任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("更新密码失败: {e}"),
+        )
+    })?;
+
+    if changed == 0 {
+        return Err((StatusCode::NOT_FOUND, "用户不存在".to_string()));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn with_scan_runtime<T>(state: &AppState, f: impl FnOnce(&mut ScanRuntime) -> T) -> T {
+    let mut guard = state
+        .scan_runtime
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut guard)
+}
+
+fn new_scan_job_id(state: &AppState, user_id: i64) -> String {
+    let seq = state.token_seq.fetch_add(1, Ordering::Relaxed);
+    format!("job-{}-{user_id}-{seq:x}", now_ts())
+}
+
+fn prune_scan_jobs(runtime: &mut ScanRuntime) {
+    const MAX_JOB_COUNT: usize = 600;
+    if runtime.jobs.len() <= MAX_JOB_COUNT {
+        return;
+    }
+
+    let mut finished_ids = runtime
+        .jobs
+        .iter()
+        .filter_map(|(job_id, job)| {
+            if job.status == "running" || job.status == "queued" {
+                None
+            } else {
+                Some((job_id.clone(), job.queued_at))
+            }
+        })
+        .collect::<Vec<_>>();
+    finished_ids.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let remove_count = runtime.jobs.len().saturating_sub(MAX_JOB_COUNT);
+    for (job_id, _) in finished_ids.into_iter().take(remove_count) {
+        runtime.jobs.remove(&job_id);
+    }
+}
+
+async fn start_scan_job_for_user(
+    state: &AppState,
+    user_id: i64,
+    override_root: Option<String>,
+    trigger: ScanJobTrigger,
+) -> Result<ScanJobItem, (StatusCode, String)> {
+    let targets = resolve_scan_targets(state, user_id, override_root.clone()).await?;
+    if targets.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "没有可扫描目录".to_string()));
+    }
+
+    let root_path = override_root
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let job_id = new_scan_job_id(state, user_id);
+    let queued_at = now_ts();
+    let job = ScanJobItem {
+        job_id: job_id.clone(),
+        user_id,
+        trigger: trigger.as_str().to_string(),
+        status: "queued".to_string(),
+        root_path,
+        queued_at,
+        started_at: None,
+        finished_at: None,
+        current_file: None,
+        scanned_files: 0,
+        image_files: 0,
+        indexed_files: 0,
+        updated_files: 0,
+        removed_files: 0,
+        deduped_files: 0,
+        error_message: None,
+    };
+
+    let inserted = with_scan_runtime(state, |runtime| {
+        if runtime.running_users.contains(&user_id) {
+            return false;
+        }
+        runtime.running_users.insert(user_id);
+        runtime.jobs.insert(job_id.clone(), job.clone());
+        prune_scan_jobs(runtime);
+        true
+    });
+    if !inserted {
+        return Err((StatusCode::CONFLICT, "已有扫描任务正在执行".to_string()));
+    }
+
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        let started_at = now_ts();
+        with_scan_runtime(&state_clone, |runtime| {
+            if let Some(item) = runtime.jobs.get_mut(&job_id) {
+                item.status = "running".to_string();
+                item.started_at = Some(started_at);
+            }
+        });
+
+        let db_path = state_clone.db_path.clone();
+        let progress_state = state_clone.clone();
+        let progress_job_id = job_id.clone();
+        let scan_result = tokio::task::spawn_blocking(move || {
+            scan_and_upsert_with_progress(&db_path, user_id, &targets, |snapshot| {
+                with_scan_runtime(&progress_state, |runtime| {
+                    if let Some(item) = runtime.jobs.get_mut(&progress_job_id) {
+                        item.current_file = snapshot.current_file.clone();
+                        item.scanned_files = snapshot.scanned_files;
+                        item.image_files = snapshot.image_files;
+                        item.indexed_files = snapshot.indexed_files;
+                        item.updated_files = snapshot.updated_files;
+                        item.removed_files = snapshot.removed_files;
+                        item.deduped_files = snapshot.deduped_files;
+                    }
+                });
+            })
+        })
+        .await;
+
+        let finished_at = now_ts();
+        with_scan_runtime(&state_clone, |runtime| {
+            runtime.running_users.remove(&user_id);
+            if let Some(item) = runtime.jobs.get_mut(&job_id) {
+                item.finished_at = Some(finished_at);
+                item.current_file = None;
+                match scan_result {
+                    Ok(Ok(stats)) => {
+                        item.status = "success".to_string();
+                        item.scanned_files = stats.scanned_files;
+                        item.image_files = stats.image_files;
+                        item.indexed_files = stats.indexed_files;
+                        item.updated_files = stats.updated_files;
+                        item.removed_files = stats.removed_files;
+                        item.deduped_files = stats.deduped_files;
+                        item.error_message = None;
+                    }
+                    Ok(Err(error)) => {
+                        item.status = "failed".to_string();
+                        item.error_message = Some(format!("扫描执行失败: {error}"));
+                    }
+                    Err(error) => {
+                        item.status = "failed".to_string();
+                        item.error_message = Some(format!("扫描任务失败: {error}"));
+                    }
+                }
+            }
+            prune_scan_jobs(runtime);
+        });
+    });
+
+    Ok(job)
+}
+
+async fn run_scan_for_user(
+    state: &AppState,
+    user_id: i64,
+    override_root: Option<String>,
+) -> Result<ScanResponse, (StatusCode, String)> {
+    let targets = resolve_scan_targets(state, user_id, override_root).await?;
+    if targets.is_empty() {
+        return Ok(ScanResponse {
+            scanned_files: 0,
+            image_files: 0,
+        });
     }
 
     let db_path = state.db_path.clone();
-    let root_for_scan = root_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        scan_and_upsert(&db_path, user_id, &targets).map(|stats| ScanResponse {
+            scanned_files: stats.scanned_files,
+            image_files: stats.image_files,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("扫描任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("扫描执行失败: {e}"),
+        )
+    })?;
 
-    let result = tokio::task::spawn_blocking(move || scan_and_upsert(&db_path, &root_for_scan))
-        .await
-        .map_err(|e| {
+    Ok(result)
+}
+
+async fn resolve_scan_targets(
+    state: &AppState,
+    user_id: i64,
+    override_root: Option<String>,
+) -> Result<Vec<RootScanTarget>, (StatusCode, String)> {
+    if let Some(root) = override_root {
+        let trimmed = root.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let canonical = PathBuf::from(trimmed).canonicalize().map_err(|e| {
             (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("扫描任务失败: {e}"),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("扫描执行失败: {e}"),
+                StatusCode::BAD_REQUEST,
+                format!("扫描目录不存在或不可访问: {e}"),
             )
         })?;
+        if !canonical.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "扫描路径必须是目录".to_string()));
+        }
 
-    Ok(ScanResponse {
-        scanned_files: result.0,
-        image_files: result.1,
+        return Ok(vec![RootScanTarget {
+            root_id: None,
+            root_path: canonical,
+        }]);
+    }
+
+    let db_path = state.db_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, root_path
+             FROM user_roots
+             WHERE user_id = ?1 AND enabled = 1
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![user_id], |row| {
+            let root_id: i64 = row.get(0)?;
+            let root_path: String = row.get(1)?;
+            Ok((root_id, root_path))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (root_id, root_path) = row?;
+            let canonical = match PathBuf::from(&root_path).canonicalize() {
+                Ok(value) if value.is_dir() => value,
+                _ => continue,
+            };
+            out.push(RootScanTarget {
+                root_id: Some(root_id),
+                root_path: canonical,
+            });
+        }
+
+        Ok::<Vec<RootScanTarget>, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取扫描目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取扫描目录失败: {e}"),
+        )
     })
 }
 
 async fn list_photos_core(
     state: &AppState,
+    user_id: i64,
     query: PhotoListQuery,
 ) -> Result<PhotoListResponse, (StatusCode, String)> {
     let page = query.page.unwrap_or(1).max(1);
@@ -453,17 +1457,17 @@ async fn list_photos_core(
     let offset = ((page - 1) * page_size) as i64;
 
     let db_path = state.db_path.clone();
-
     let items = tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(db_path)?;
+        let conn = open_db(&db_path)?;
         let mut stmt = conn.prepare(
             "SELECT id, file_name, file_size, modified_ts, path
              FROM photos
+             WHERE user_id = ?1
              ORDER BY modified_ts DESC, id DESC
-             LIMIT ?1 OFFSET ?2",
+             LIMIT ?2 OFFSET ?3",
         )?;
 
-        let rows = stmt.query_map(params![page_size as i64, offset], |row| {
+        let rows = stmt.query_map(params![user_id, page_size as i64, offset], |row| {
             Ok(PhotoItem {
                 id: row.get(0)?,
                 file_name: row.get(1)?,
@@ -477,7 +1481,7 @@ async fn list_photos_core(
         for item in rows {
             out.push(item?);
         }
-        Ok::<_, rusqlite::Error>(out)
+        Ok::<Vec<PhotoItem>, anyhow::Error>(out)
     })
     .await
     .map_err(|e| {
@@ -502,10 +1506,11 @@ async fn list_photos_core(
 
 async fn read_raw_photo(
     state: &AppState,
+    user_id: i64,
     request_headers: &HeaderMap,
     path: &str,
 ) -> Result<Response, (StatusCode, String)> {
-    let canonical_file = resolve_indexed_photo_path(state, path).await?;
+    let canonical_file = resolve_indexed_photo_path(state, user_id, path).await?;
     let metadata = tokio::fs::metadata(&canonical_file).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -531,11 +1536,12 @@ async fn read_raw_photo(
 
 async fn read_preview_photo(
     state: &AppState,
+    user_id: i64,
     request_headers: &HeaderMap,
     path: &str,
     size: PreviewSize,
 ) -> Result<Response, (StatusCode, String)> {
-    let canonical_file = resolve_indexed_photo_path(state, path).await?;
+    let canonical_file = resolve_indexed_photo_path(state, user_id, path).await?;
     let metadata = tokio::fs::metadata(&canonical_file).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -571,7 +1577,7 @@ async fn read_preview_photo(
                 return Ok(attach_image_cache_headers(response, &etag));
             }
             Err(e) => {
-                // 转码失败时回退原始文件，避免直接 415 导致前端整块空白。
+                // 转码失败时回退原始文件，避免整块空白。
                 eprintln!("HEIC 转码失败，回退原始文件: {e}");
             }
         }
@@ -582,6 +1588,7 @@ async fn read_preview_photo(
     let max_edge = size.max_edge();
     let cache_tag = size.cache_tag().to_string();
     let _permit = acquire_preview_permit(state).await?;
+
     let preview_result = tokio::task::spawn_blocking(move || {
         generate_raster_preview(&source_file, &cache_dir, max_edge, &cache_tag)
     })
@@ -592,6 +1599,7 @@ async fn read_preview_photo(
             format!("普通图片预览任务失败: {e}"),
         )
     })?;
+
     if let Ok(bytes) = preview_result {
         let response = ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response();
         return Ok(attach_image_cache_headers(response, &etag));
@@ -611,12 +1619,17 @@ async fn read_preview_photo(
 async fn acquire_preview_permit(
     state: &AppState,
 ) -> Result<OwnedSemaphorePermit, (StatusCode, String)> {
-    state.preview_workers.clone().acquire_owned().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("预览并发控制异常: {e}"),
-        )
-    })
+    state
+        .preview_workers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("预览并发控制异常: {e}"),
+            )
+        })
 }
 
 fn attach_image_cache_headers(mut response: Response, etag: &str) -> Response {
@@ -675,21 +1688,20 @@ fn build_file_etag(path: &Path, metadata: &std::fs::Metadata, variant: &str) -> 
 
 async fn resolve_indexed_photo_path(
     state: &AppState,
+    user_id: i64,
     path: &str,
 ) -> Result<PathBuf, (StatusCode, String)> {
-    let indexed = is_indexed_photo_path(state.db_path.clone(), path.to_string()).await?;
+    let canonical = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|_| (StatusCode::NOT_FOUND, "文件不存在或路径非法".to_string()))?;
+    let canonical_text = canonical.to_string_lossy().to_string();
+
+    let indexed = is_indexed_photo_path(state.db_path.clone(), user_id, canonical_text).await?;
     if !indexed {
         return Err((StatusCode::FORBIDDEN, "图片未被索引，拒绝访问".to_string()));
     }
 
-    let requested_path = PathBuf::from(path);
-    if !requested_path.exists() {
-        return Err((StatusCode::NOT_FOUND, "文件不存在".to_string()));
-    }
-
-    requested_path
-        .canonicalize()
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("非法路径: {e}")))
+    Ok(canonical)
 }
 
 fn is_heic_file(path: &Path) -> bool {
@@ -888,13 +1900,19 @@ fn command_exists(name: &str) -> bool {
 
 async fn is_indexed_photo_path(
     db_path: PathBuf,
+    user_id: i64,
     path: String,
 ) -> Result<bool, (StatusCode, String)> {
     tokio::task::spawn_blocking(move || {
-        let conn = Connection::open(db_path)?;
-        let mut stmt = conn.prepare("SELECT EXISTS(SELECT 1 FROM photos WHERE path = ?1)")?;
-        let exists: i64 = stmt.query_row(params![path], |row| row.get(0))?;
-        Ok::<bool, rusqlite::Error>(exists == 1)
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT EXISTS(
+               SELECT 1 FROM photo_sources
+               WHERE user_id = ?1 AND path = ?2
+             )",
+        )?;
+        let exists: i64 = stmt.query_row(params![user_id, path], |row| row.get(0))?;
+        Ok::<bool, anyhow::Error>(exists == 1)
     })
     .await
     .map_err(|e| {
@@ -906,31 +1924,50 @@ async fn is_indexed_photo_path(
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("路径校验数据库失败: {e}"),
+            format!("路径校验失败: {e}"),
         )
     })
+}
+
+async fn require_login(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<SessionInfo, (StatusCode, String)> {
+    let token = extract_bearer_token(headers)?;
+    validate_session(state, &token).await.ok_or((
+        StatusCode::UNAUTHORIZED,
+        "登录已过期，请重新登录".to_string(),
+    ))
 }
 
 async fn require_admin(
     headers: &HeaderMap,
     state: &AppState,
-) -> Result<String, (StatusCode, String)> {
-    let (username, _) = require_admin_with_expire(headers, state).await?;
-    Ok(username)
+) -> Result<SessionInfo, (StatusCode, String)> {
+    let session = require_login(headers, state).await?;
+    if !session.is_admin {
+        return Err((StatusCode::FORBIDDEN, "仅管理员可执行该操作".to_string()));
+    }
+    Ok(session)
 }
 
-async fn require_admin_with_expire(
+async fn require_login_with_optional_token(
     headers: &HeaderMap,
+    token: Option<&str>,
     state: &AppState,
-) -> Result<(String, i64), (StatusCode, String)> {
-    let token = extract_bearer_token(headers)?;
-    let (username, expires_at) = validate_admin_token_with_expire(state, &token)
-        .await
-        .ok_or((
+) -> Result<SessionInfo, (StatusCode, String)> {
+    if let Some(token) = token {
+        if token.is_empty() {
+            return Err((StatusCode::UNAUTHORIZED, "token 不能为空".to_string()));
+        }
+
+        return validate_session(state, token).await.ok_or((
             StatusCode::UNAUTHORIZED,
             "登录已过期，请重新登录".to_string(),
-        ))?;
-    Ok((username, expires_at))
+        ));
+    }
+
+    require_login(headers, state).await
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
@@ -954,19 +1991,11 @@ fn extract_bearer_token(headers: &HeaderMap) -> Result<String, (StatusCode, Stri
     Ok(token.to_string())
 }
 
-async fn validate_admin_token(state: &AppState, token: &str) -> Option<String> {
-    validate_admin_token_with_expire(state, token)
-        .await
-        .map(|(username, _)| username)
-}
-
-async fn validate_admin_token_with_expire(state: &AppState, token: &str) -> Option<(String, i64)> {
+async fn validate_session(state: &AppState, token: &str) -> Option<SessionInfo> {
     let now = now_ts();
     let mut sessions = state.sessions.write().await;
     sessions.retain(|_, session| session.expires_at > now);
-    sessions
-        .get(token)
-        .map(|session| (session.username.clone(), session.expires_at))
+    sessions.get(token).cloned()
 }
 
 fn generate_token(state: &AppState, username: &str) -> String {
@@ -990,6 +2019,17 @@ fn now_ts() -> i64 {
         .as_secs() as i64
 }
 
+fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
+}
+
 fn init_db(db_path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = db_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -997,87 +2037,530 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
         }
     }
 
-    let conn = Connection::open(db_path)?;
+    let conn = open_db(db_path)?;
+
+    if table_exists(&conn, "photos")? && !column_exists(&conn, "photos", "user_id")? {
+        let legacy_name = format!("photos_legacy_{}", now_ts());
+        conn.execute(&format!("ALTER TABLE photos RENAME TO {legacy_name}"), [])?;
+    }
+
     conn.execute_batch(
         "
-        CREATE TABLE IF NOT EXISTS photos (
+        CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            path TEXT NOT NULL UNIQUE,
-            file_name TEXT NOT NULL,
-            file_size INTEGER NOT NULL,
-            modified_ts INTEGER NOT NULL,
+            username TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            auto_scan_enabled INTEGER NOT NULL DEFAULT 0,
+            scan_interval_secs INTEGER NOT NULL DEFAULT 900,
+            next_scan_at INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         );
 
-        CREATE INDEX IF NOT EXISTS idx_photos_modified_ts ON photos(modified_ts DESC);
+        CREATE TABLE IF NOT EXISTS user_roots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            root_path TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(user_id, root_path),
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS photo_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            root_id INTEGER,
+            path TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            modified_ts INTEGER NOT NULL,
+            last_seen_ts INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(user_id, path),
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY(root_id) REFERENCES user_roots(id) ON DELETE SET NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS photos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            path TEXT NOT NULL,
+            file_name TEXT NOT NULL,
+            file_size INTEGER NOT NULL,
+            modified_ts INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(user_id, content_hash),
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_users_next_scan_at
+            ON users(auto_scan_enabled, next_scan_at);
+
+        CREATE INDEX IF NOT EXISTS idx_roots_user_enabled
+            ON user_roots(user_id, enabled);
+
+        CREATE INDEX IF NOT EXISTS idx_sources_user_root_seen
+            ON photo_sources(user_id, root_id, last_seen_ts);
+
+        CREATE INDEX IF NOT EXISTS idx_sources_user_hash
+            ON photo_sources(user_id, content_hash);
+
+        CREATE INDEX IF NOT EXISTS idx_photos_user_modified
+            ON photos(user_id, modified_ts DESC, id DESC);
         ",
     )?;
 
     Ok(())
 }
 
-fn scan_and_upsert(db_path: &Path, root_path: &Path) -> anyhow::Result<(usize, usize)> {
+fn table_exists(conn: &Connection, table_name: &str) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name = ?1
+        )",
+    )?;
+    let exists: i64 = stmt.query_row(params![table_name], |row| row.get(0))?;
+    Ok(exists == 1)
+}
+
+fn column_exists(conn: &Connection, table_name: &str, column_name: &str) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table_name})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct BootstrapUsers {
+    public_user_id: i64,
+}
+
+fn ensure_bootstrap_users(
+    db_path: &Path,
+    admin_username: &str,
+    admin_password: &str,
+    public_username: &str,
+    public_password: &str,
+    default_root: &str,
+    default_scan_interval_secs: i64,
+) -> anyhow::Result<BootstrapUsers> {
+    let conn = open_db(db_path)?;
+    let now = now_ts();
+
+    let admin_id = ensure_user(
+        &conn,
+        admin_username,
+        admin_password,
+        true,
+        default_scan_interval_secs,
+        now,
+    )?;
+
+    let public_id = if public_username == admin_username {
+        admin_id
+    } else {
+        ensure_user(
+            &conn,
+            public_username,
+            public_password,
+            false,
+            default_scan_interval_secs,
+            now,
+        )?
+    };
+
+    let default_root_path = PathBuf::from(default_root);
+    std::fs::create_dir_all(&default_root_path)?;
+    let canonical_root = default_root_path.canonicalize()?;
+    let canonical_text = canonical_root.to_string_lossy().to_string();
+
+    ensure_user_root(&conn, admin_id, &canonical_text, now)?;
+    ensure_user_root(&conn, public_id, &canonical_text, now)?;
+
+    Ok(BootstrapUsers {
+        public_user_id: public_id,
+    })
+}
+
+fn ensure_user(
+    conn: &Connection,
+    username: &str,
+    password: &str,
+    is_admin: bool,
+    scan_interval_secs: i64,
+    now: i64,
+) -> anyhow::Result<i64> {
+    let mut stmt = conn.prepare("SELECT id FROM users WHERE username = ?1")?;
+    if let Some(id) = stmt
+        .query_row(params![username], |row| row.get::<_, i64>(0))
+        .optional()?
+    {
+        return Ok(id);
+    }
+
+    let password_hash = hash_password(password)?;
+    conn.execute(
+        "INSERT INTO users(
+            username, password_hash, is_admin,
+            auto_scan_enabled, scan_interval_secs, next_scan_at,
+            created_at, updated_at
+         ) VALUES(?1, ?2, ?3, 0, ?4, 0, ?5, ?5)",
+        params![
+            username,
+            password_hash,
+            if is_admin { 1 } else { 0 },
+            scan_interval_secs,
+            now,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn ensure_user_root(
+    conn: &Connection,
+    user_id: i64,
+    root_path: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "INSERT INTO user_roots(user_id, root_path, enabled, created_at, updated_at)
+         VALUES(?1, ?2, 1, ?3, ?3)
+         ON CONFLICT(user_id, root_path)
+         DO UPDATE SET enabled = 1, updated_at = excluded.updated_at",
+        params![user_id, root_path, now],
+    )?;
+    Ok(())
+}
+
+fn hash_password(password: &str) -> anyhow::Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow!("密码哈希失败: {e}"))?
+        .to_string();
+    Ok(hash)
+}
+
+fn verify_password(password: &str, password_hash: &str) -> anyhow::Result<bool> {
+    let parsed = PasswordHash::new(password_hash).map_err(|e| anyhow!("密码哈希格式无效: {e}"))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
+
+fn scan_and_upsert(
+    db_path: &Path,
+    user_id: i64,
+    targets: &[RootScanTarget],
+) -> anyhow::Result<ScanExecutionStats> {
+    scan_and_upsert_with_progress(db_path, user_id, targets, |_| {})
+}
+
+fn scan_and_upsert_with_progress<F>(
+    db_path: &Path,
+    user_id: i64,
+    targets: &[RootScanTarget],
+    mut on_progress: F,
+) -> anyhow::Result<ScanExecutionStats>
+where
+    F: FnMut(ScanProgressSnapshot),
+{
     let mut scanned_files = 0usize;
     let mut image_files = 0usize;
+    let mut indexed_files = 0usize;
+    let mut updated_files = 0usize;
+    let mut removed_files = 0usize;
+    let mut deduped_files = 0usize;
 
-    let conn = Connection::open(db_path)?;
+    let conn = open_db(db_path)?;
     let tx = conn.unchecked_transaction()?;
+    let now = now_ts();
 
-    let now_ts = now_ts();
-
-    for entry in WalkDir::new(root_path).follow_links(false).into_iter() {
-        let entry = match entry {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        if !entry.file_type().is_file() {
+    for target in targets {
+        if !target.root_path.exists() || !target.root_path.is_dir() {
             continue;
         }
 
-        scanned_files += 1;
-        let path = entry.path();
+        for entry in WalkDir::new(&target.root_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(should_keep_walk_entry)
+        {
+            let entry = match entry {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
 
-        if !is_supported_image(path) {
-            continue;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+
+            scanned_files += 1;
+            let path = entry.path();
+
+            if !is_supported_image(path) {
+                if scanned_files % 16 == 0 {
+                    on_progress(ScanProgressSnapshot {
+                        current_file: Some(path.to_string_lossy().to_string()),
+                        scanned_files,
+                        image_files,
+                        indexed_files,
+                        updated_files,
+                        removed_files,
+                        deduped_files,
+                    });
+                }
+                continue;
+            }
+            image_files += 1;
+
+            let canonical_file = match path.canonicalize() {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let path_text = canonical_file.to_string_lossy().to_string();
+
+            let metadata = match std::fs::metadata(&canonical_file) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+
+            let file_name = canonical_file
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let file_size = metadata.len() as i64;
+            let modified_ts = metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+
+            let existing = {
+                let mut stmt = tx.prepare(
+                    "SELECT file_size, modified_ts, content_hash
+                     FROM photo_sources
+                     WHERE user_id = ?1 AND path = ?2",
+                )?;
+                stmt.query_row(params![user_id, path_text], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()?
+            };
+
+            let mut is_new_entry = false;
+            let mut is_updated_entry = false;
+            let content_hash = if let Some((old_size, old_modified, old_hash)) = existing {
+                if old_size == file_size && old_modified == modified_ts {
+                    old_hash
+                } else {
+                    is_updated_entry = true;
+                    compute_content_hash(&canonical_file)?
+                }
+            } else {
+                is_new_entry = true;
+                compute_content_hash(&canonical_file)?
+            };
+
+            tx.execute(
+                "INSERT INTO photo_sources(
+                    user_id, root_id, path, content_hash,
+                    file_name, file_size, modified_ts,
+                    last_seen_ts, created_at, updated_at
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+                 ON CONFLICT(user_id, path)
+                 DO UPDATE SET
+                    root_id = COALESCE(excluded.root_id, photo_sources.root_id),
+                    content_hash = excluded.content_hash,
+                    file_name = excluded.file_name,
+                    file_size = excluded.file_size,
+                    modified_ts = excluded.modified_ts,
+                    last_seen_ts = excluded.last_seen_ts,
+                    updated_at = excluded.updated_at",
+                params![
+                    user_id,
+                    target.root_id,
+                    path_text,
+                    content_hash,
+                    file_name,
+                    file_size,
+                    modified_ts,
+                    now,
+                ],
+            )?;
+            if is_new_entry {
+                indexed_files += 1;
+            } else if is_updated_entry {
+                updated_files += 1;
+            }
+
+            if scanned_files % 8 == 0 {
+                on_progress(ScanProgressSnapshot {
+                    current_file: Some(path_text),
+                    scanned_files,
+                    image_files,
+                    indexed_files,
+                    updated_files,
+                    removed_files,
+                    deduped_files,
+                });
+            }
         }
 
-        image_files += 1;
+        if let Some(root_id) = target.root_id {
+            let removed = tx.execute(
+                "DELETE FROM photo_sources
+                 WHERE user_id = ?1
+                   AND root_id = ?2
+                   AND last_seen_ts < ?3",
+                params![user_id, root_id, now],
+            )?;
+            removed_files += removed;
+            on_progress(ScanProgressSnapshot {
+                current_file: None,
+                scanned_files,
+                image_files,
+                indexed_files,
+                updated_files,
+                removed_files,
+                deduped_files,
+            });
+        }
+    }
 
-        let metadata = match std::fs::metadata(path) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+    let rebuild = rebuild_user_photos(&tx, user_id, now)?;
+    deduped_files = rebuild.deduped_files;
+    tx.commit()?;
 
-        let file_name = path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let path_str = path.to_string_lossy().to_string();
-        let file_size = metadata.len() as i64;
-        let modified_ts = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+    let final_stats = ScanExecutionStats {
+        scanned_files,
+        image_files,
+        indexed_files,
+        updated_files,
+        removed_files,
+        deduped_files,
+    };
+    on_progress(ScanProgressSnapshot {
+        current_file: None,
+        scanned_files: final_stats.scanned_files,
+        image_files: final_stats.image_files,
+        indexed_files: final_stats.indexed_files,
+        updated_files: final_stats.updated_files,
+        removed_files: final_stats.removed_files,
+        deduped_files: final_stats.deduped_files,
+    });
+    Ok(final_stats)
+}
+
+#[derive(Default)]
+struct RebuildStats {
+    deduped_files: usize, // 去重跳过数量
+}
+
+fn rebuild_user_photos(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: i64,
+    now: i64,
+) -> anyhow::Result<RebuildStats> {
+    tx.execute("DELETE FROM photos WHERE user_id = ?1", params![user_id])?;
+
+    let mut stmt = tx.prepare(
+        "SELECT content_hash, path, file_name, file_size, modified_ts
+         FROM photo_sources
+         WHERE user_id = ?1
+         ORDER BY modified_ts DESC, id DESC",
+    )?;
+
+    let rows = stmt.query_map(params![user_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+
+    let mut seen_hashes = HashSet::new();
+    let mut deduped_files = 0usize;
+    for row in rows {
+        let (content_hash, path, file_name, file_size, modified_ts) = row?;
+        if !seen_hashes.insert(content_hash.clone()) {
+            deduped_files += 1;
+            continue;
+        }
 
         tx.execute(
-            "INSERT INTO photos(path, file_name, file_size, modified_ts, created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT(path) DO UPDATE SET
-                file_name = excluded.file_name,
-                file_size = excluded.file_size,
-                modified_ts = excluded.modified_ts,
-                updated_at = excluded.updated_at",
-            params![path_str, file_name, file_size, modified_ts, now_ts],
+            "INSERT INTO photos(
+                user_id, content_hash, path,
+                file_name, file_size, modified_ts,
+                created_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                user_id,
+                content_hash,
+                path,
+                file_name,
+                file_size,
+                modified_ts,
+                now,
+            ],
         )?;
     }
 
-    tx.commit()?;
-    Ok((scanned_files, image_files))
+    Ok(RebuildStats { deduped_files })
+}
+
+fn compute_content_hash(path: &Path) -> anyhow::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = [0u8; 256 * 1024];
+
+    loop {
+        let size = file.read(&mut buffer)?;
+        if size == 0 {
+            break;
+        }
+        hasher.update(&buffer[..size]);
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn should_keep_walk_entry(entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 {
+        // 根目录必须保留，否则 WalkDir 不会继续向下遍历。
+        return true;
+    }
+
+    if entry.file_type().is_dir() {
+        // 仅跳过隐藏目录（如 .git、.cache），普通目录继续扫描。
+        return entry
+            .file_name()
+            .to_str()
+            .map(|name| !name.starts_with('.'))
+            .unwrap_or(true);
+    }
+
+    // 文件条目保留，后续再按扩展名筛选图片类型。
+    true
 }
 
 fn is_supported_image(path: &Path) -> bool {
@@ -1096,5 +2579,7 @@ fn is_supported_image(path: &Path) -> bool {
             | Some("gif")
             | Some("heic")
             | Some("heif")
+            | Some("tif")
+            | Some("tiff")
     )
 }

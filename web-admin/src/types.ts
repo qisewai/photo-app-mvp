@@ -9,7 +9,9 @@ export interface AdminLoginResponse {
 }
 
 export interface AdminMeResponse {
+  user_id: number; // 当前登录用户 ID
   username: string; // 当前登录用户名
+  is_admin: boolean; // 是否管理员
   expires_at: number; // token 过期时间（秒级时间戳）
 }
 
@@ -21,6 +23,25 @@ export interface HeicToolStatusResponse {
 export interface ScanResponse {
   scanned_files: number; // 扫描到的总文件数
   image_files: number; // 识别出的图片文件数
+}
+
+export interface ScanJobItem {
+  job_id: string; // 任务 ID
+  user_id: number; // 任务所属用户 ID
+  trigger: "manual" | "auto"; // 触发方式
+  status: "queued" | "running" | "success" | "failed"; // 任务状态
+  root_path: string | null; // 指定扫描目录，null 表示按已配置目录扫描
+  queued_at: number; // 任务创建时间（秒级时间戳）
+  started_at: number | null; // 任务开始时间（秒级时间戳）
+  finished_at: number | null; // 任务结束时间（秒级时间戳）
+  current_file: string | null; // 当前扫描文件
+  scanned_files: number; // 已扫描文件数（含非图片）
+  image_files: number; // 已识别图片数
+  indexed_files: number; // 新增索引文件数
+  updated_files: number; // 更新索引文件数
+  removed_files: number; // 删除索引文件数
+  deduped_files: number; // 去重跳过文件数
+  error_message: string | null; // 失败错误信息
 }
 
 export interface PhotoItem {
@@ -35,6 +56,38 @@ export interface PhotoListResponse {
   page: number; // 当前页码
   page_size: number; // 当前页大小
   items: PhotoItem[]; // 本页图片列表
+}
+
+export interface RootItem {
+  id: number; // 目录记录 ID
+  root_path: string; // 扫描目录绝对路径
+  enabled: boolean; // 是否启用
+  updated_at: number; // 最后更新时间（秒级时间戳）
+}
+
+export interface ScanSettingResponse {
+  enabled: boolean; // 是否启用定时扫描
+  interval_secs: number; // 扫描间隔（秒）
+  next_scan_at: number; // 下次计划扫描时间（秒级时间戳）
+}
+
+export interface ScanSettingUpdateRequest {
+  enabled?: boolean; // 是否启用定时扫描
+  interval_secs?: number; // 扫描间隔（秒）
+}
+
+export interface UserItem {
+  id: number; // 用户 ID
+  username: string; // 用户名
+  is_admin: boolean; // 是否管理员
+  auto_scan_enabled: boolean; // 是否启用定时扫描
+  scan_interval_secs: number; // 当前扫描间隔（秒）
+}
+
+export interface UserCreateRequest {
+  username: string; // 新用户名称
+  password: string; // 新用户密码
+  is_admin?: boolean; // 是否创建为管理员
 }
 
 export type PhotoGroupMode = "none" | "day" | "week" | "month" | "year";

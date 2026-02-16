@@ -4,9 +4,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { adminLogin } from "../api/photoApi";
-
-const TOKEN_KEY = "photo_admin_token";
-const TOKEN_EXPIRE_KEY = "photo_admin_token_expires_at";
+import { TOKEN_EXPIRE_KEY, TOKEN_KEY } from "../constants/auth";
 
 export function LoginPage() {
   const navigate = useNavigate();

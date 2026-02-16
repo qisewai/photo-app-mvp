@@ -5,7 +5,12 @@ import type {
   AdminMeResponse,
   HeicToolStatusResponse,
   PhotoListResponse,
-  ScanResponse,
+  RootItem,
+  ScanJobItem,
+  ScanSettingResponse,
+  ScanSettingUpdateRequest,
+  UserCreateRequest,
+  UserItem,
 } from "../types";
 
 export function adminLogin(payload: AdminLoginRequest) {
@@ -24,13 +29,18 @@ export function fetchHeicTools(token: string) {
 }
 
 export function adminScan(token: string, rootPath?: string) {
-  return requestJson<ScanResponse>("/api/v1/admin/scan", {
+  return requestJson<ScanJobItem>("/api/v1/admin/scan", {
     method: "POST",
     token,
     body: JSON.stringify({
       root_path: rootPath?.trim() ? rootPath.trim() : null,
     }),
   });
+}
+
+export function fetchAdminScanJobs(token: string, limit = 20) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJson<ScanJobItem[]>(`/api/v1/admin/scan-jobs?${params.toString()}`, { token });
 }
 
 export function fetchAdminPhotos(token: string, page: number, pageSize: number) {
@@ -40,5 +50,56 @@ export function fetchAdminPhotos(token: string, page: number, pageSize: number) 
   });
   return requestJson<PhotoListResponse>(`/api/v1/admin/photos?${params.toString()}`, {
     token,
+  });
+}
+
+export function fetchAdminRoots(token: string) {
+  return requestJson<RootItem[]>("/api/v1/admin/roots", { token });
+}
+
+export function addAdminRoot(token: string, rootPath: string) {
+  return requestJson<RootItem>("/api/v1/admin/roots", {
+    method: "POST",
+    token,
+    body: JSON.stringify({ root_path: rootPath }),
+  });
+}
+
+export function removeAdminRoot(token: string, rootId: number) {
+  return requestJson<Record<string, never>>(`/api/v1/admin/roots/${rootId}`, {
+    method: "DELETE",
+    token,
+  });
+}
+
+export function fetchAdminScanSettings(token: string) {
+  return requestJson<ScanSettingResponse>("/api/v1/admin/scan-settings", { token });
+}
+
+export function updateAdminScanSettings(token: string, payload: ScanSettingUpdateRequest) {
+  return requestJson<ScanSettingResponse>("/api/v1/admin/scan-settings", {
+    method: "PUT",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAdminUsers(token: string) {
+  return requestJson<UserItem[]>("/api/v1/admin/users", { token });
+}
+
+export function createAdminUser(token: string, payload: UserCreateRequest) {
+  return requestJson<UserItem>("/api/v1/admin/users", {
+    method: "POST",
+    token,
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateAdminUserPassword(token: string, userId: number, password: string) {
+  return requestJson<Record<string, never>>(`/api/v1/admin/users/${userId}/password`, {
+    method: "PUT",
+    token,
+    body: JSON.stringify({ password }),
   });
 }
