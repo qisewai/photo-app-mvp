@@ -15,7 +15,7 @@ interface PhotoViewerProps {
   open: boolean; // 弹层是否显示
   index: number; // 当前展示图片索引
   photos: PhotoItem[]; // 已加载图片数据
-  buildPreviewUrl: (path: string) => string;
+  buildPreviewUrl: (path: string, size?: "thumb" | "viewer") => string;
   buildRawUrl: (path: string) => string;
   onClose: () => void;
   onChangeIndex: (index: number) => void;
@@ -42,7 +42,7 @@ export function PhotoViewer({
     if (!photo) {
       return "";
     }
-    return buildPreviewUrl(photo.path);
+    return buildPreviewUrl(photo.path, "viewer");
   }, [buildPreviewUrl, photo]);
   const rawUrl = useMemo(() => {
     if (!photo) {

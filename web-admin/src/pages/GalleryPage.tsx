@@ -21,9 +21,7 @@ import { AuthExpiredError } from "../api/client";
 import { adminMe, adminScan, fetchAdminPhotos, fetchHeicTools } from "../api/photoApi";
 import { PhotoViewer } from "../components/PhotoViewer";
 import { PhotoWall } from "../components/PhotoWall";
-import { useInfiniteScroll } from "../hooks/useInfiniteScroll";
 import type { PhotoGroupMode } from "../types";
-import { buildPhotoGroups } from "../utils/grouping";
 
 const TOKEN_KEY = "photo_admin_token";
 const TOKEN_EXPIRE_KEY = "photo_admin_token_expires_at";
@@ -119,19 +117,9 @@ export function GalleryPage() {
     return photosQuery.data.pages.flatMap((page) => page.items);
   }, [photosQuery.data]);
 
-  const groups = useMemo(() => buildPhotoGroups(photos, groupMode), [groupMode, photos]);
-
-  const indexMap = useMemo(() => {
-    const map = new Map<number, number>();
-    photos.forEach((photo, index) => {
-      map.set(photo.id, index);
-    });
-    return map;
-  }, [photos]);
-
   const buildPreviewUrl = useCallback(
-    (path: string) => {
-      const params = new URLSearchParams({ path, token: token ?? "" });
+    (path: string, size: "thumb" | "viewer" = "viewer") => {
+      const params = new URLSearchParams({ path, token: token ?? "", size });
       return `/api/v1/admin/preview?${params.toString()}`;
     },
     [token]
@@ -145,16 +133,17 @@ export function GalleryPage() {
     [token]
   );
 
-  const sentinelRef = useInfiniteScroll({
-    enabled:
-      Boolean(token) &&
-      Boolean(photosQuery.hasNextPage) &&
-      !photosQuery.isFetchingNextPage &&
-      !photosQuery.isLoading,
-    onLoadMore: () => {
-      void photosQuery.fetchNextPage();
-    },
-  });
+  const handleLoadMore = useCallback(() => {
+    if (!photosQuery.hasNextPage || photosQuery.isFetchingNextPage || photosQuery.isLoading) {
+      return;
+    }
+    void photosQuery.fetchNextPage();
+  }, [
+    photosQuery.fetchNextPage,
+    photosQuery.hasNextPage,
+    photosQuery.isFetchingNextPage,
+    photosQuery.isLoading,
+  ]);
 
   const handleScan = useCallback(async () => {
     if (!token) {
@@ -173,6 +162,10 @@ export function GalleryPage() {
       setScanning(false);
     }
   }, [apiMessage, scanPath, token]);
+
+  const handleOpenPhoto = useCallback((index: number) => {
+    setViewer({ open: true, index });
+  }, []);
 
   const currentPhoto = photos[viewer.index];
 
@@ -264,23 +257,16 @@ export function GalleryPage() {
             ) : (
               <PhotoWall
                 photos={photos}
-                groups={groups}
                 groupMode={groupMode}
-                indexMap={indexMap}
                 buildPreviewUrl={buildPreviewUrl}
                 buildRawUrl={buildRawUrl}
-                onOpenPhoto={(index) => setViewer({ open: true, index })}
+                onOpenPhoto={handleOpenPhoto}
+                hasNextPage={Boolean(photosQuery.hasNextPage)}
+                isFetchingNextPage={photosQuery.isFetchingNextPage}
+                onLoadMore={handleLoadMore}
               />
             )}
           </Spin>
-
-          <div ref={sentinelRef} className="infinite-sentinel">
-            {photosQuery.isFetchingNextPage
-              ? "正在加载更多图片..."
-              : photosQuery.hasNextPage
-                ? "下滑自动加载更多"
-                : "已加载全部图片"}
-          </div>
         </Card>
       </Layout.Content>
 

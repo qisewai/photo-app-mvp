@@ -59,6 +59,28 @@ export function buildPhotoGroups(items: PhotoItem[], mode: PhotoGroupMode): Phot
   return Array.from(map.values());
 }
 
+export function formatGroupLabel(mode: PhotoGroupMode, ts: number): string | null {
+  if (mode === "none") {
+    return null;
+  }
+
+  const time = dayjs.unix(ts);
+  if (mode === "day") {
+    return time.format("YYYY年MM月DD日");
+  }
+
+  if (mode === "week") {
+    const weekNo = time.isoWeek();
+    return `${time.isoWeekYear()}年第${weekNo}周`;
+  }
+
+  if (mode === "month") {
+    return time.format("YYYY年MM月");
+  }
+
+  return time.format("YYYY年");
+}
+
 export function formatPhotoTime(ts: number): string {
   return dayjs.unix(ts).format("YYYY-MM-DD HH:mm");
 }

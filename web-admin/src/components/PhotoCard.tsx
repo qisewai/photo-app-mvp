@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 
 import type { PhotoItem } from "../types";
 import { formatPhotoTime } from "../utils/grouping";
@@ -6,20 +6,25 @@ import { formatPhotoTime } from "../utils/grouping";
 interface PhotoCardProps {
   item: PhotoItem; // 当前图片数据
   index: number; // 全量图片索引，用于打开浏览器
-  buildPreviewUrl: (path: string) => string;
+  groupLabel: string | null; // 当前分组标签（统一网格展示）
+  buildPreviewUrl: (path: string, size?: "thumb" | "viewer") => string;
   buildRawUrl: (path: string) => string;
   onOpen: (index: number) => void;
 }
 
-export function PhotoCard({
+function PhotoCardImpl({
   item,
   index,
+  groupLabel,
   buildPreviewUrl,
   buildRawUrl,
   onOpen,
 }: PhotoCardProps) {
   const [useRaw, setUseRaw] = useState(false);
-  const previewUrl = useMemo(() => buildPreviewUrl(item.path), [buildPreviewUrl, item.path]);
+  const previewUrl = useMemo(
+    () => buildPreviewUrl(item.path, "thumb"),
+    [buildPreviewUrl, item.path]
+  );
   const rawUrl = useMemo(() => buildRawUrl(item.path), [buildRawUrl, item.path]);
 
   return (
@@ -38,7 +43,10 @@ export function PhotoCard({
           {item.file_name}
         </div>
         <div className="photo-card-time">{formatPhotoTime(item.modified_ts)}</div>
+        {groupLabel && <div className="photo-card-group">{groupLabel}</div>}
       </div>
     </article>
   );
 }
+
+export const PhotoCard = memo(PhotoCardImpl);

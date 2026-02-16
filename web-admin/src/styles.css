@@ -115,35 +115,29 @@ body {
 
 .photo-wall {
   display: grid;
-  gap: 18px;
-}
-
-.photo-group {
-  display: grid;
-  gap: 10px;
-}
-
-.photo-group-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin: 4px 0;
-}
-
-.photo-group-head h3 {
-  margin: 0;
-  font-size: 16px;
-}
-
-.photo-group-head span {
-  color: var(--text-sub);
-  font-size: 13px;
-}
-
-.photo-grid {
-  display: grid;
   gap: 12px;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+}
+
+.photo-wall-viewport {
+  height: min(72vh, 980px);
+  overflow: auto;
+  overflow-x: hidden;
+  border-radius: 12px;
+}
+
+.photo-wall-inner {
+  position: relative;
+  width: 100%;
+}
+
+.photo-grid-row {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 100%;
+  display: grid;
+  align-items: start;
+  will-change: transform;
+  contain: layout paint;
 }
 
 .photo-card {
@@ -153,6 +147,9 @@ body {
   background: #fff;
   cursor: pointer;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
 }
 
 .photo-card:hover {
@@ -176,6 +173,7 @@ body {
 
 .photo-card-meta {
   padding: 8px 10px;
+  min-height: 56px;
 }
 
 .photo-card-name {
@@ -188,6 +186,12 @@ body {
 
 .photo-card-time {
   color: var(--text-sub);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.photo-card-group {
+  color: #1d4ed8;
   font-size: 12px;
   margin-top: 3px;
 }
@@ -272,9 +276,8 @@ body {
     grid-template-columns: 1fr;
   }
 
-  .photo-grid {
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-    gap: 10px;
+  .photo-wall-viewport {
+    height: min(68vh, 760px);
   }
 
   .photo-viewer-stage {
