@@ -1,0 +1,1 @@
+cargo:rerun-if-changed=/home/ning/photo-app-mvp/backend/web_dist

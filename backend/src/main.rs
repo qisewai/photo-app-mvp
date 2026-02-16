@@ -9,9 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context};
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{params, Connection};
@@ -20,7 +20,8 @@ use tokio::sync::RwLock;
 use tower_http::cors::{Any, CorsLayer};
 use walkdir::WalkDir;
 
-const ADMIN_HTML: &str = include_str!("admin.html");
+// 由 build.rs 生成的函数：按相对路径读取内嵌的 Web 资源
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
 const SESSION_TTL_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone)]
@@ -144,8 +145,11 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&state.preview_cache_dir)?;
 
     let app = Router::new()
-        .route("/", get(admin_page))
-        .route("/admin", get(admin_page))
+        .route("/", get(admin_index))
+        .route("/admin", get(admin_index))
+        .route("/admin/", get(admin_index))
+        .route("/admin/*path", get(admin_spa_fallback))
+        .route("/assets/*path", get(web_asset))
         .route("/health", get(health))
         .route("/api/v1/scan", post(scan_photos))
         .route("/api/v1/photos", get(list_photos))
@@ -181,8 +185,53 @@ async fn shutdown_signal() {
     println!("shutdown signal received");
 }
 
-async fn admin_page() -> Html<&'static str> {
-    Html(ADMIN_HTML)
+async fn admin_index() -> Response {
+    serve_web_file("index.html", true)
+}
+
+async fn admin_spa_fallback(AxumPath(path): AxumPath<String>) -> Response {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return serve_web_file("index.html", true);
+    }
+    serve_web_file(path, true)
+}
+
+async fn web_asset(AxumPath(path): AxumPath<String>) -> Response {
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return (StatusCode::NOT_FOUND, "资源不存在").into_response();
+    }
+    serve_web_file(&format!("assets/{path}"), false)
+}
+
+fn serve_web_file(path: &str, spa_fallback: bool) -> Response {
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, "非法资源路径").into_response();
+    }
+
+    if let Some(bytes) = embedded_web_asset(path) {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        return ([(header::CONTENT_TYPE, mime.as_ref())], bytes.to_vec()).into_response();
+    }
+
+    if spa_fallback {
+        if let Some(index) = embedded_web_asset("index.html") {
+            return (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                index.to_vec(),
+            )
+                .into_response();
+        }
+
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "前端资源尚未构建，请先执行 ./scripts/build_backend_unraid.sh",
+        )
+            .into_response();
+    }
+
+    (StatusCode::NOT_FOUND, "资源不存在").into_response()
 }
 
 async fn health() -> Json<HealthResponse> {
