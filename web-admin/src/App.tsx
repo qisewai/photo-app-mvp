@@ -5,6 +5,7 @@ import { GalleryPage } from "./pages/GalleryPage";
 import { JobsPage } from "./pages/JobsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SystemInfoPage } from "./pages/SystemInfoPage";
 import { UsersPage } from "./pages/UsersPage";
 
 export default function App() {
@@ -16,6 +17,7 @@ export default function App() {
           <Route index element={<Navigate to="/admin/gallery" replace />} />
           <Route path="gallery" element={<GalleryPage />} />
           <Route path="jobs" element={<JobsPage />} />
+          <Route path="system" element={<SystemInfoPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="users" element={<UsersPage />} />
         </Route>

@@ -190,6 +190,20 @@ body {
   gap: 4px;
 }
 
+.system-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.system-meta-grid .ant-typography {
+  margin-bottom: 0;
+}
+
+.disk-usage-cell {
+  min-width: 140px;
+}
+
 .create-user-row {
   display: grid;
   grid-template-columns: 1fr 1fr auto auto;
@@ -410,6 +424,10 @@ body {
 
   .photo-wall-viewport {
     height: min(68vh, 760px);
+  }
+
+  .system-meta-grid {
+    grid-template-columns: 1fr;
   }
 
   .photo-viewer-stage {

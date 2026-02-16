@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   AppstoreOutlined,
+  HddOutlined,
   LogoutOutlined,
   PictureOutlined,
   ReloadOutlined,
@@ -28,6 +29,9 @@ function getPageTitle(pathname: string): string {
   if (pathname.startsWith("/admin/jobs")) {
     return "扫描任务";
   }
+  if (pathname.startsWith("/admin/system")) {
+    return "设备信息";
+  }
   if (pathname.startsWith("/admin/settings")) {
     return "系统设置";
   }
@@ -40,6 +44,9 @@ function getPageTitle(pathname: string): string {
 function getSelectedKey(pathname: string): string {
   if (pathname.startsWith("/admin/jobs")) {
     return "/admin/jobs";
+  }
+  if (pathname.startsWith("/admin/system")) {
+    return "/admin/system";
   }
   if (pathname.startsWith("/admin/settings")) {
     return "/admin/settings";
@@ -109,6 +116,7 @@ export function AdminLayout() {
     const items: AdminNavItem[] = [
       { key: "/admin/gallery", label: "图库", icon: <PictureOutlined /> },
       { key: "/admin/jobs", label: "扫描任务", icon: <UnorderedListOutlined /> },
+      { key: "/admin/system", label: "设备信息", icon: <HddOutlined /> },
       { key: "/admin/settings", label: "系统设置", icon: <SettingOutlined /> },
     ];
     if (meQuery.data?.is_admin) {

@@ -29,7 +29,7 @@ export interface ScanJobItem {
   job_id: string; // 任务 ID
   user_id: number; // 任务所属用户 ID
   trigger: "manual" | "auto"; // 触发方式
-  status: "queued" | "running" | "success" | "failed"; // 任务状态
+  status: "queued" | "running" | "success" | "failed" | "stopped"; // 任务状态
   root_path: string | null; // 指定扫描目录，null 表示按已配置目录扫描
   queued_at: number; // 任务创建时间（秒级时间戳）
   started_at: number | null; // 任务开始时间（秒级时间戳）
@@ -41,6 +41,8 @@ export interface ScanJobItem {
   updated_files: number; // 更新索引文件数
   removed_files: number; // 删除索引文件数
   deduped_files: number; // 去重跳过文件数
+  stop_requested: boolean; // 是否已请求停止
+  stop_requested_at: number | null; // 请求停止时间
   error_message: string | null; // 失败错误信息
 }
 
@@ -88,6 +90,33 @@ export interface UserCreateRequest {
   username: string; // 新用户名称
   password: string; // 新用户密码
   is_admin?: boolean; // 是否创建为管理员
+}
+
+export interface SystemDiskInfo {
+  name: string; // 磁盘名称
+  mount_point: string; // 挂载点
+  file_system: string; // 文件系统类型
+  total_bytes: number; // 总容量（字节）
+  available_bytes: number; // 可用容量（字节）
+  used_bytes: number; // 已用容量（字节）
+}
+
+export interface SystemInfoResponse {
+  hostname: string; // 主机名
+  os_name: string; // 操作系统名称
+  os_version: string; // 操作系统版本
+  kernel_version: string; // 内核版本
+  uptime_secs: number; // 系统运行秒数
+  cpu_cores: number; // CPU 核心数
+  cpu_usage_percent: number; // CPU 平均占用
+  total_memory_bytes: number; // 总内存（字节）
+  used_memory_bytes: number; // 已用内存（字节）
+  total_swap_bytes: number; // 交换分区总量（字节）
+  used_swap_bytes: number; // 交换分区已用（字节）
+  process_memory_bytes: number; // 本程序常驻内存（字节）
+  process_virtual_memory_bytes: number; // 本程序虚拟内存（字节）
+  process_cpu_usage_percent: number; // 本程序 CPU 占用
+  disks: SystemDiskInfo[]; // 磁盘信息
 }
 
 export type PhotoGroupMode = "none" | "day" | "week" | "month" | "year";

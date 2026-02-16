@@ -21,6 +21,7 @@ use axum::{Json, Router};
 use rand::rngs::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind, RefreshKind, System};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use walkdir::WalkDir;
@@ -170,6 +171,35 @@ struct HeicToolStatusResponse {
 }
 
 #[derive(Serialize)]
+struct SystemDiskInfo {
+    name: String,         // 磁盘名称
+    mount_point: String,  // 挂载点
+    file_system: String,  // 文件系统类型
+    total_bytes: u64,     // 总容量（字节）
+    available_bytes: u64, // 可用容量（字节）
+    used_bytes: u64,      // 已用容量（字节）
+}
+
+#[derive(Serialize)]
+struct SystemInfoResponse {
+    hostname: String,                  // 主机名
+    os_name: String,                   // 操作系统名称
+    os_version: String,                // 操作系统版本
+    kernel_version: String,            // 内核版本
+    uptime_secs: u64,                  // 系统运行秒数
+    cpu_cores: usize,                  // CPU 核心数
+    cpu_usage_percent: f32,            // CPU 平均占用百分比
+    total_memory_bytes: u64,           // 系统总内存（字节）
+    used_memory_bytes: u64,            // 系统已用内存（字节）
+    total_swap_bytes: u64,             // 系统总交换分区（字节）
+    used_swap_bytes: u64,              // 系统已用交换分区（字节）
+    process_memory_bytes: u64,         // 本程序常驻内存（字节）
+    process_virtual_memory_bytes: u64, // 本程序虚拟内存（字节）
+    process_cpu_usage_percent: f32,    // 本程序 CPU 占用百分比
+    disks: Vec<SystemDiskInfo>,        // 磁盘信息列表
+}
+
+#[derive(Serialize)]
 struct RootItem {
     id: i64,
     root_path: String,
@@ -233,22 +263,24 @@ impl ScanJobTrigger {
 
 #[derive(Clone, Serialize)]
 struct ScanJobItem {
-    job_id: String,                // 任务 ID
-    user_id: i64,                  // 任务所属用户
-    trigger: String,               // 触发方式（manual/auto）
-    status: String,                // 任务状态（queued/running/success/failed）
-    root_path: Option<String>,     // 指定扫描目录，None 表示按用户目录扫描
-    queued_at: i64,                // 排队时间
-    started_at: Option<i64>,       // 开始时间
-    finished_at: Option<i64>,      // 结束时间
-    current_file: Option<String>,  // 当前扫描到的文件
-    scanned_files: usize,          // 已扫描文件数（含非图片）
-    image_files: usize,            // 已识别图片数
-    indexed_files: usize,          // 新增索引文件数
-    updated_files: usize,          // 更新索引文件数
-    removed_files: usize,          // 删除索引文件数
-    deduped_files: usize,          // 去重跳过文件数
-    error_message: Option<String>, // 失败错误信息
+    job_id: String,                 // 任务 ID
+    user_id: i64,                   // 任务所属用户
+    trigger: String,                // 触发方式（manual/auto）
+    status: String,                 // 任务状态（queued/running/success/failed）
+    root_path: Option<String>,      // 指定扫描目录，None 表示按用户目录扫描
+    queued_at: i64,                 // 排队时间
+    started_at: Option<i64>,        // 开始时间
+    finished_at: Option<i64>,       // 结束时间
+    current_file: Option<String>,   // 当前扫描到的文件
+    scanned_files: usize,           // 已扫描文件数（含非图片）
+    image_files: usize,             // 已识别图片数
+    indexed_files: usize,           // 新增索引文件数
+    updated_files: usize,           // 更新索引文件数
+    removed_files: usize,           // 删除索引文件数
+    deduped_files: usize,           // 去重跳过文件数
+    stop_requested: bool,           // 是否已请求停止
+    stop_requested_at: Option<i64>, // 请求停止时间
+    error_message: Option<String>,  // 失败错误信息
 }
 
 #[derive(Default)]
@@ -281,6 +313,7 @@ struct ScanExecutionStats {
     updated_files: usize, // 更新索引文件数
     removed_files: usize, // 删除索引文件数
     deduped_files: usize, // 去重跳过文件数
+    stopped: bool,        // 是否被用户中断
 }
 
 #[tokio::main]
@@ -363,9 +396,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/admin/login", post(admin_login))
         .route("/api/v1/admin/me", get(admin_me))
         .route("/api/v1/admin/heic-tools", get(admin_heic_tools))
+        .route("/api/v1/admin/system-info", get(admin_system_info))
         .route("/api/v1/admin/scan", post(admin_scan_photos))
         .route("/api/v1/admin/scan-jobs", get(admin_list_scan_jobs))
         .route("/api/v1/admin/scan-jobs/:id", get(admin_get_scan_job))
+        .route(
+            "/api/v1/admin/scan-jobs/:id/stop",
+            post(admin_stop_scan_job),
+        )
         .route("/api/v1/admin/photos", get(admin_list_photos))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
@@ -655,6 +693,30 @@ async fn admin_heic_tools(
     }))
 }
 
+async fn admin_system_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SystemInfoResponse>, (StatusCode, String)> {
+    require_login(&headers, &state).await?;
+
+    let info = tokio::task::spawn_blocking(collect_system_info)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取系统信息任务失败: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取系统信息失败: {e}"),
+            )
+        })?;
+
+    Ok(Json(info))
+}
+
 async fn admin_scan_photos(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -707,6 +769,37 @@ async fn admin_get_scan_job(
     if item.user_id != session.user_id {
         return Err((StatusCode::FORBIDDEN, "无权访问该扫描任务".to_string()));
     }
+
+    Ok(Json(item))
+}
+
+async fn admin_stop_scan_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ScanJobItem>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let now = now_ts();
+
+    let updated = with_scan_runtime(&state, |runtime| {
+        let item = runtime.jobs.get_mut(&id);
+        match item {
+            None => Err((StatusCode::NOT_FOUND, "扫描任务不存在".to_string())),
+            Some(item) => {
+                if item.user_id != session.user_id {
+                    return Err((StatusCode::FORBIDDEN, "无权停止该扫描任务".to_string()));
+                }
+                if item.status == "queued" || item.status == "running" {
+                    item.stop_requested = true;
+                    if item.stop_requested_at.is_none() {
+                        item.stop_requested_at = Some(now);
+                    }
+                }
+                Ok(item.clone())
+            }
+        }
+    });
+    let item = updated?;
 
     Ok(Json(item))
 }
@@ -1257,6 +1350,8 @@ async fn start_scan_job_for_user(
         updated_files: 0,
         removed_files: 0,
         deduped_files: 0,
+        stop_requested: false,
+        stop_requested_at: None,
         error_message: None,
     };
 
@@ -1276,30 +1371,59 @@ async fn start_scan_job_for_user(
     let state_clone = state.clone();
     tokio::spawn(async move {
         let started_at = now_ts();
-        with_scan_runtime(&state_clone, |runtime| {
-            if let Some(item) = runtime.jobs.get_mut(&job_id) {
-                item.status = "running".to_string();
-                item.started_at = Some(started_at);
+        let should_skip = with_scan_runtime(&state_clone, |runtime| {
+            let Some(item) = runtime.jobs.get_mut(&job_id) else {
+                runtime.running_users.remove(&user_id);
+                return true;
+            };
+
+            if item.stop_requested {
+                // 任务还未真正执行即收到停止请求，直接结束。
+                item.status = "stopped".to_string();
+                item.finished_at = Some(started_at);
+                runtime.running_users.remove(&user_id);
+                return true;
             }
+
+            item.status = "running".to_string();
+            item.started_at = Some(started_at);
+            false
         });
+        if should_skip {
+            return;
+        }
 
         let db_path = state_clone.db_path.clone();
         let progress_state = state_clone.clone();
         let progress_job_id = job_id.clone();
         let scan_result = tokio::task::spawn_blocking(move || {
-            scan_and_upsert_with_progress(&db_path, user_id, &targets, |snapshot| {
-                with_scan_runtime(&progress_state, |runtime| {
-                    if let Some(item) = runtime.jobs.get_mut(&progress_job_id) {
-                        item.current_file = snapshot.current_file.clone();
-                        item.scanned_files = snapshot.scanned_files;
-                        item.image_files = snapshot.image_files;
-                        item.indexed_files = snapshot.indexed_files;
-                        item.updated_files = snapshot.updated_files;
-                        item.removed_files = snapshot.removed_files;
-                        item.deduped_files = snapshot.deduped_files;
-                    }
-                });
-            })
+            scan_and_upsert_with_progress(
+                &db_path,
+                user_id,
+                &targets,
+                |snapshot| {
+                    with_scan_runtime(&progress_state, |runtime| {
+                        if let Some(item) = runtime.jobs.get_mut(&progress_job_id) {
+                            item.current_file = snapshot.current_file.clone();
+                            item.scanned_files = snapshot.scanned_files;
+                            item.image_files = snapshot.image_files;
+                            item.indexed_files = snapshot.indexed_files;
+                            item.updated_files = snapshot.updated_files;
+                            item.removed_files = snapshot.removed_files;
+                            item.deduped_files = snapshot.deduped_files;
+                        }
+                    });
+                },
+                || {
+                    with_scan_runtime(&progress_state, |runtime| {
+                        runtime
+                            .jobs
+                            .get(&progress_job_id)
+                            .map(|item| item.stop_requested)
+                            .unwrap_or(false)
+                    })
+                },
+            )
         })
         .await;
 
@@ -1311,7 +1435,11 @@ async fn start_scan_job_for_user(
                 item.current_file = None;
                 match scan_result {
                     Ok(Ok(stats)) => {
-                        item.status = "success".to_string();
+                        item.status = if stats.stopped {
+                            "stopped".to_string()
+                        } else {
+                            "success".to_string()
+                        };
                         item.scanned_files = stats.scanned_files;
                         item.image_files = stats.image_files;
                         item.indexed_files = stats.indexed_files;
@@ -2019,6 +2147,71 @@ fn now_ts() -> i64 {
         .as_secs() as i64
 }
 
+fn collect_system_info() -> anyhow::Result<SystemInfoResponse> {
+    let refresh_kind = RefreshKind::new()
+        .with_cpu(CpuRefreshKind::everything())
+        .with_memory(MemoryRefreshKind::everything())
+        .with_processes(ProcessRefreshKind::everything());
+    let mut system = System::new_with_specifics(refresh_kind);
+
+    system.refresh_memory();
+    system.refresh_cpu();
+    // CPU 占用率需要两次采样间隔才能更准确。
+    std::thread::sleep(Duration::from_millis(180));
+    system.refresh_cpu();
+    system.refresh_processes_specifics(ProcessRefreshKind::everything());
+
+    let cpu_cores = system.cpus().len();
+    let cpu_usage_percent = if cpu_cores == 0 {
+        0.0
+    } else {
+        system.cpus().iter().map(|cpu| cpu.cpu_usage()).sum::<f32>() / cpu_cores as f32
+    };
+
+    let process = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|pid| system.process(pid));
+    let process_memory_bytes = process.map(|p| p.memory()).unwrap_or(0);
+    let process_virtual_memory_bytes = process.map(|p| p.virtual_memory()).unwrap_or(0);
+    let process_cpu_usage_percent = process.map(|p| p.cpu_usage()).unwrap_or(0.0);
+
+    let disks = Disks::new_with_refreshed_list();
+    let disk_infos = disks
+        .list()
+        .iter()
+        .map(|disk| {
+            let total = disk.total_space();
+            let available = disk.available_space();
+            SystemDiskInfo {
+                name: disk.name().to_string_lossy().to_string(),
+                mount_point: disk.mount_point().to_string_lossy().to_string(),
+                file_system: disk.file_system().to_string_lossy().to_string(),
+                total_bytes: total,
+                available_bytes: available,
+                used_bytes: total.saturating_sub(available),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Ok(SystemInfoResponse {
+        hostname: System::host_name().unwrap_or_else(|| "unknown".to_string()),
+        os_name: System::name().unwrap_or_else(|| "unknown".to_string()),
+        os_version: System::os_version().unwrap_or_else(|| "unknown".to_string()),
+        kernel_version: System::kernel_version().unwrap_or_else(|| "unknown".to_string()),
+        uptime_secs: System::uptime(),
+        cpu_cores,
+        cpu_usage_percent,
+        total_memory_bytes: system.total_memory(),
+        used_memory_bytes: system.used_memory(),
+        total_swap_bytes: system.total_swap(),
+        used_swap_bytes: system.used_swap(),
+        process_memory_bytes,
+        process_virtual_memory_bytes,
+        process_cpu_usage_percent,
+        disks: disk_infos,
+    })
+}
+
 fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -2264,17 +2457,19 @@ fn scan_and_upsert(
     user_id: i64,
     targets: &[RootScanTarget],
 ) -> anyhow::Result<ScanExecutionStats> {
-    scan_and_upsert_with_progress(db_path, user_id, targets, |_| {})
+    scan_and_upsert_with_progress(db_path, user_id, targets, |_| {}, || false)
 }
 
-fn scan_and_upsert_with_progress<F>(
+fn scan_and_upsert_with_progress<F, S>(
     db_path: &Path,
     user_id: i64,
     targets: &[RootScanTarget],
     mut on_progress: F,
+    mut should_stop: S,
 ) -> anyhow::Result<ScanExecutionStats>
 where
     F: FnMut(ScanProgressSnapshot),
+    S: FnMut() -> bool,
 {
     let mut scanned_files = 0usize;
     let mut image_files = 0usize;
@@ -2282,21 +2477,31 @@ where
     let mut updated_files = 0usize;
     let mut removed_files = 0usize;
     let mut deduped_files = 0usize;
+    let mut stopped = false;
 
     let conn = open_db(db_path)?;
     let tx = conn.unchecked_transaction()?;
     let now = now_ts();
 
+    let mut stop_current_scan = false;
     for target in targets {
         if !target.root_path.exists() || !target.root_path.is_dir() {
             continue;
         }
 
+        let mut root_completed = true;
         for entry in WalkDir::new(&target.root_path)
             .follow_links(false)
             .into_iter()
             .filter_entry(should_keep_walk_entry)
         {
+            if should_stop() {
+                stopped = true;
+                root_completed = false;
+                stop_current_scan = true;
+                break;
+            }
+
             let entry = match entry {
                 Ok(value) => value,
                 Err(_) => continue,
@@ -2424,24 +2629,30 @@ where
             }
         }
 
-        if let Some(root_id) = target.root_id {
-            let removed = tx.execute(
-                "DELETE FROM photo_sources
+        if root_completed {
+            if let Some(root_id) = target.root_id {
+                let removed = tx.execute(
+                    "DELETE FROM photo_sources
                  WHERE user_id = ?1
                    AND root_id = ?2
                    AND last_seen_ts < ?3",
-                params![user_id, root_id, now],
-            )?;
-            removed_files += removed;
-            on_progress(ScanProgressSnapshot {
-                current_file: None,
-                scanned_files,
-                image_files,
-                indexed_files,
-                updated_files,
-                removed_files,
-                deduped_files,
-            });
+                    params![user_id, root_id, now],
+                )?;
+                removed_files += removed;
+                on_progress(ScanProgressSnapshot {
+                    current_file: None,
+                    scanned_files,
+                    image_files,
+                    indexed_files,
+                    updated_files,
+                    removed_files,
+                    deduped_files,
+                });
+            }
+        }
+
+        if stop_current_scan {
+            break;
         }
     }
 
@@ -2456,6 +2667,7 @@ where
         updated_files,
         removed_files,
         deduped_files,
+        stopped,
     };
     on_progress(ScanProgressSnapshot {
         current_file: None,

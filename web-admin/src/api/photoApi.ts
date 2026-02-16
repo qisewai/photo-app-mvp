@@ -9,6 +9,7 @@ import type {
   ScanJobItem,
   ScanSettingResponse,
   ScanSettingUpdateRequest,
+  SystemInfoResponse,
   UserCreateRequest,
   UserItem,
 } from "../types";
@@ -28,6 +29,10 @@ export function fetchHeicTools(token: string) {
   return requestJson<HeicToolStatusResponse>("/api/v1/admin/heic-tools", { token });
 }
 
+export function fetchAdminSystemInfo(token: string) {
+  return requestJson<SystemInfoResponse>("/api/v1/admin/system-info", { token });
+}
+
 export function adminScan(token: string, rootPath?: string) {
   return requestJson<ScanJobItem>("/api/v1/admin/scan", {
     method: "POST",
@@ -41,6 +46,13 @@ export function adminScan(token: string, rootPath?: string) {
 export function fetchAdminScanJobs(token: string, limit = 20) {
   const params = new URLSearchParams({ limit: String(limit) });
   return requestJson<ScanJobItem[]>(`/api/v1/admin/scan-jobs?${params.toString()}`, { token });
+}
+
+export function stopAdminScanJob(token: string, jobId: string) {
+  return requestJson<ScanJobItem>(`/api/v1/admin/scan-jobs/${encodeURIComponent(jobId)}/stop`, {
+    method: "POST",
+    token,
+  });
 }
 
 export function fetchAdminPhotos(token: string, page: number, pageSize: number) {
