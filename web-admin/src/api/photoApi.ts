@@ -2,6 +2,7 @@ import { requestJson } from "./client";
 import type {
   AdminLoginRequest,
   AdminLoginResponse,
+  GeoPhotoResponse,
   AdminMeResponse,
   HeicToolStatusResponse,
   PhotoListResponse,
@@ -61,6 +62,35 @@ export function fetchAdminPhotos(token: string, page: number, pageSize: number) 
     page_size: String(pageSize),
   });
   return requestJson<PhotoListResponse>(`/api/v1/admin/photos?${params.toString()}`, {
+    token,
+  });
+}
+
+export function fetchAdminMapPhotos(
+  token: string,
+  params: {
+    minLng: number;
+    minLat: number;
+    maxLng: number;
+    maxLat: number;
+    limit?: number;
+    zoom?: number;
+  }
+) {
+  const query = new URLSearchParams({
+    min_lng: String(params.minLng),
+    min_lat: String(params.minLat),
+    max_lng: String(params.maxLng),
+    max_lat: String(params.maxLat),
+  });
+  if (params.limit) {
+    query.set("limit", String(params.limit));
+  }
+  if (typeof params.zoom === "number") {
+    query.set("zoom", params.zoom.toFixed(2));
+  }
+
+  return requestJson<GeoPhotoResponse>(`/api/v1/admin/photos-map?${query.toString()}`, {
     token,
   });
 }

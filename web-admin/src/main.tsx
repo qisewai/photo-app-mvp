@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { ConfigProvider } from "antd";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "antd/dist/reset.css";
+import "maplibre-gl/dist/maplibre-gl.css";
 
 import App from "./App";
 import "./styles.css";

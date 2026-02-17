@@ -60,6 +60,17 @@ export interface PhotoListResponse {
   items: PhotoItem[]; // 本页图片列表
 }
 
+export interface GeoPhotoItem extends PhotoItem {
+  latitude: number; // 拍摄纬度
+  longitude: number; // 拍摄经度
+}
+
+export interface GeoPhotoResponse {
+  items: GeoPhotoItem[]; // 地图范围内的照片点位
+  total_in_bbox: number; // 当前视野内的照片总数（未截断）
+  truncated: boolean; // 是否因接口上限被截断
+}
+
 export interface RootItem {
   id: number; // 目录记录 ID
   root_path: string; // 扫描目录绝对路径

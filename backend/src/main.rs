@@ -1,7 +1,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -95,6 +95,34 @@ struct PhotoListResponse {
     page: u32,
     page_size: u32,
     items: Vec<PhotoItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminMapPhotoQuery {
+    min_lng: f64,
+    min_lat: f64,
+    max_lng: f64,
+    max_lat: f64,
+    limit: Option<u32>,
+    zoom: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct GeoPhotoItem {
+    id: i64,
+    file_name: String,
+    file_size: i64,
+    modified_ts: i64,
+    path: String,
+    latitude: f64,
+    longitude: f64,
+}
+
+#[derive(Serialize)]
+struct GeoPhotoResponse {
+    items: Vec<GeoPhotoItem>,
+    total_in_bbox: usize,
+    truncated: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +434,7 @@ async fn main() -> anyhow::Result<()> {
             post(admin_stop_scan_job),
         )
         .route("/api/v1/admin/photos", get(admin_list_photos))
+        .route("/api/v1/admin/photos-map", get(admin_list_map_photos))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
         .route(
@@ -812,6 +841,114 @@ async fn admin_list_photos(
 ) -> Result<Json<PhotoListResponse>, (StatusCode, String)> {
     let session = require_login(&headers, &state).await?;
     let result = list_photos_core(&state, session.user_id, query).await?;
+    Ok(Json(result))
+}
+
+async fn admin_list_map_photos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminMapPhotoQuery>,
+) -> Result<Json<GeoPhotoResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let _zoom = query.zoom.unwrap_or(0.0);
+    let limit = query.limit.unwrap_or(2000).clamp(1, 5000) as i64;
+
+    if !query.min_lng.is_finite()
+        || !query.max_lng.is_finite()
+        || !query.min_lat.is_finite()
+        || !query.max_lat.is_finite()
+    {
+        return Err((StatusCode::BAD_REQUEST, "地图范围参数无效".to_string()));
+    }
+    if query.min_lng < -180.0
+        || query.max_lng > 180.0
+        || query.min_lat < -90.0
+        || query.max_lat > 90.0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "地图范围超出经纬度边界".to_string(),
+        ));
+    }
+    if query.min_lng > query.max_lng || query.min_lat > query.max_lat {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "地图范围最小值不能大于最大值".to_string(),
+        ));
+    }
+
+    let db_path = state.db_path.clone();
+    let user_id = session.user_id;
+    let min_lng = query.min_lng;
+    let max_lng = query.max_lng;
+    let min_lat = query.min_lat;
+    let max_lat = query.max_lat;
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+
+        let total_in_bbox: i64 = conn.query_row(
+            "SELECT COUNT(1)
+             FROM photos
+             WHERE user_id = ?1
+               AND latitude IS NOT NULL
+               AND longitude IS NOT NULL
+               AND latitude BETWEEN ?2 AND ?3
+               AND longitude BETWEEN ?4 AND ?5",
+            params![user_id, min_lat, max_lat, min_lng, max_lng],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, file_size, modified_ts, path, latitude, longitude
+             FROM photos
+             WHERE user_id = ?1
+               AND latitude IS NOT NULL
+               AND longitude IS NOT NULL
+               AND latitude BETWEEN ?2 AND ?3
+               AND longitude BETWEEN ?4 AND ?5
+             ORDER BY modified_ts DESC, id DESC
+             LIMIT ?6",
+        )?;
+
+        let rows = stmt.query_map(
+            params![user_id, min_lat, max_lat, min_lng, max_lng, limit],
+            |row| {
+                Ok(GeoPhotoItem {
+                    id: row.get(0)?,
+                    file_name: row.get(1)?,
+                    file_size: row.get(2)?,
+                    modified_ts: row.get(3)?,
+                    path: row.get(4)?,
+                    latitude: row.get(5)?,
+                    longitude: row.get(6)?,
+                })
+            },
+        )?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok::<GeoPhotoResponse, anyhow::Error>(GeoPhotoResponse {
+            truncated: total_in_bbox > items.len() as i64,
+            total_in_bbox: total_in_bbox as usize,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询地图点位任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询地图点位失败: {e}"),
+        )
+    })?;
+
     Ok(Json(result))
 }
 
@@ -2127,6 +2264,8 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
             file_name TEXT NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
+            latitude REAL,
+            longitude REAL,
             last_seen_ts INTEGER NOT NULL,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
@@ -2143,6 +2282,8 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
             file_name TEXT NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
+            latitude REAL,
+            longitude REAL,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             UNIQUE(user_id, content_hash),
@@ -2163,8 +2304,16 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_photos_user_modified
             ON photos(user_id, modified_ts DESC, id DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_photos_user_geo
+            ON photos(user_id, latitude, longitude);
         ",
     )?;
+
+    ensure_column(&conn, "photo_sources", "latitude", "REAL")?;
+    ensure_column(&conn, "photo_sources", "longitude", "REAL")?;
+    ensure_column(&conn, "photos", "latitude", "REAL")?;
+    ensure_column(&conn, "photos", "longitude", "REAL")?;
 
     Ok(())
 }
@@ -2189,6 +2338,22 @@ fn column_exists(conn: &Connection, table_name: &str, column_name: &str) -> anyh
         }
     }
     Ok(false)
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+    column_type: &str,
+) -> anyhow::Result<()> {
+    if column_exists(conn, table_name, column_name)? {
+        return Ok(());
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}"),
+        [],
+    )?;
+    Ok(())
 }
 
 struct BootstrapUsers {
@@ -2412,7 +2577,7 @@ where
 
             let existing = {
                 let mut stmt = tx.prepare(
-                    "SELECT file_size, modified_ts, content_hash
+                    "SELECT file_size, modified_ts, content_hash, latitude, longitude
                      FROM photo_sources
                      WHERE user_id = ?1 AND path = ?2",
                 )?;
@@ -2421,6 +2586,8 @@ where
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<f64>>(3)?,
+                        row.get::<_, Option<f64>>(4)?,
                     ))
                 })
                 .optional()?
@@ -2428,24 +2595,35 @@ where
 
             let mut is_new_entry = false;
             let mut is_updated_entry = false;
-            let content_hash = if let Some((old_size, old_modified, old_hash)) = existing {
-                if old_size == file_size && old_modified == modified_ts {
-                    old_hash
+            let (content_hash, latitude, longitude) =
+                if let Some((old_size, old_modified, old_hash, old_lat, old_lng)) = existing {
+                    if old_size == file_size && old_modified == modified_ts {
+                        (old_hash, old_lat, old_lng)
+                    } else {
+                        is_updated_entry = true;
+                        let gps = extract_photo_gps(&canonical_file);
+                        (
+                            compute_content_hash(&canonical_file)?,
+                            gps.map(|value| value.0),
+                            gps.map(|value| value.1),
+                        )
+                    }
                 } else {
-                    is_updated_entry = true;
-                    compute_content_hash(&canonical_file)?
-                }
-            } else {
-                is_new_entry = true;
-                compute_content_hash(&canonical_file)?
-            };
+                    is_new_entry = true;
+                    let gps = extract_photo_gps(&canonical_file);
+                    (
+                        compute_content_hash(&canonical_file)?,
+                        gps.map(|value| value.0),
+                        gps.map(|value| value.1),
+                    )
+                };
 
             tx.execute(
                 "INSERT INTO photo_sources(
                     user_id, root_id, path, content_hash,
-                    file_name, file_size, modified_ts,
+                    file_name, file_size, modified_ts, latitude, longitude,
                     last_seen_ts, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)
                  ON CONFLICT(user_id, path)
                  DO UPDATE SET
                     root_id = COALESCE(excluded.root_id, photo_sources.root_id),
@@ -2453,6 +2631,8 @@ where
                     file_name = excluded.file_name,
                     file_size = excluded.file_size,
                     modified_ts = excluded.modified_ts,
+                    latitude = excluded.latitude,
+                    longitude = excluded.longitude,
                     last_seen_ts = excluded.last_seen_ts,
                     updated_at = excluded.updated_at",
                 params![
@@ -2463,6 +2643,8 @@ where
                     file_name,
                     file_size,
                     modified_ts,
+                    latitude,
+                    longitude,
                     now,
                 ],
             )?;
@@ -2550,7 +2732,7 @@ fn rebuild_user_photos(
     tx.execute("DELETE FROM photos WHERE user_id = ?1", params![user_id])?;
 
     let mut stmt = tx.prepare(
-        "SELECT content_hash, path, file_name, file_size, modified_ts
+        "SELECT content_hash, path, file_name, file_size, modified_ts, latitude, longitude
          FROM photo_sources
          WHERE user_id = ?1
          ORDER BY modified_ts DESC, id DESC",
@@ -2563,13 +2745,15 @@ fn rebuild_user_photos(
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, i64>(4)?,
+            row.get::<_, Option<f64>>(5)?,
+            row.get::<_, Option<f64>>(6)?,
         ))
     })?;
 
     let mut seen_hashes = HashSet::new();
     let mut deduped_files = 0usize;
     for row in rows {
-        let (content_hash, path, file_name, file_size, modified_ts) = row?;
+        let (content_hash, path, file_name, file_size, modified_ts, latitude, longitude) = row?;
         if !seen_hashes.insert(content_hash.clone()) {
             deduped_files += 1;
             continue;
@@ -2577,10 +2761,10 @@ fn rebuild_user_photos(
 
         tx.execute(
             "INSERT INTO photos(
-                user_id, content_hash, path,
-                file_name, file_size, modified_ts,
+                user_id, content_hash, path, file_name,
+                file_size, modified_ts, latitude, longitude,
                 created_at, updated_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
             params![
                 user_id,
                 content_hash,
@@ -2588,6 +2772,8 @@ fn rebuild_user_photos(
                 file_name,
                 file_size,
                 modified_ts,
+                latitude,
+                longitude,
                 now,
             ],
         )?;
@@ -2610,6 +2796,73 @@ fn compute_content_hash(path: &Path) -> anyhow::Result<String> {
     }
 
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn extract_photo_gps(path: &Path) -> Option<(f64, f64)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+
+    let lat_field = exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)?;
+    let lat_ref_field = exif.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY)?;
+    let lng_field = exif.get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY)?;
+    let lng_ref_field = exif.get_field(exif::Tag::GPSLongitudeRef, exif::In::PRIMARY)?;
+
+    let mut latitude = parse_gps_coordinate(lat_field)?;
+    let mut longitude = parse_gps_coordinate(lng_field)?;
+
+    match parse_gps_ref(lat_ref_field)? {
+        'S' => latitude = -latitude,
+        'N' => {}
+        _ => return None,
+    }
+    match parse_gps_ref(lng_ref_field)? {
+        'W' => longitude = -longitude,
+        'E' => {}
+        _ => return None,
+    }
+
+    if !latitude.is_finite() || !longitude.is_finite() {
+        return None;
+    }
+    if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+        return None;
+    }
+
+    Some((latitude, longitude))
+}
+
+fn parse_gps_ref(field: &exif::Field) -> Option<char> {
+    let exif::Value::Ascii(values) = &field.value else {
+        return None;
+    };
+    let first = values.first()?;
+    let byte = first
+        .iter()
+        .copied()
+        .find(|value| *value != 0 && !value.is_ascii_whitespace())?;
+    Some((byte as char).to_ascii_uppercase())
+}
+
+fn parse_gps_coordinate(field: &exif::Field) -> Option<f64> {
+    let exif::Value::Rational(values) = &field.value else {
+        return None;
+    };
+    if values.len() < 3 {
+        return None;
+    }
+
+    let degree = rational_to_f64(values[0])?;
+    let minute = rational_to_f64(values[1])?;
+    let second = rational_to_f64(values[2])?;
+    Some(degree + minute / 60.0 + second / 3600.0)
+}
+
+fn rational_to_f64(value: exif::Rational) -> Option<f64> {
+    if value.denom == 0 {
+        return None;
+    }
+    Some(value.num as f64 / value.denom as f64)
 }
 
 fn should_keep_walk_entry(entry: &walkdir::DirEntry) -> bool {

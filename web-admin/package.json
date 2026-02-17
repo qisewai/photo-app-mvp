@@ -15,6 +15,7 @@
     "@tanstack/react-virtual": "^3.13.18",
     "antd": "^5.27.1",
     "dayjs": "^1.11.13",
+    "maplibre-gl": "^5.9.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.30.1"

@@ -40,6 +40,9 @@ cargo run
 - `GET /api/v1/raw?path=/absolute/path/to/image.jpg`
 - `GET /api/v1/admin/preview?path=/absolute/path/to/image.heic&token=...`（缩略图/预览图，优先 JPEG）
 - `GET /api/v1/admin/heic-tools`（查看服务端可用预览工具）
+- `GET /api/v1/admin/photos-map?min_lng=...&min_lat=...&max_lng=...&max_lat=...`（地图点位查询）
+
+说明：地图点位基于扫描时提取的 EXIF GPS 信息，旧数据需重新扫描后才会出现在地图上。
 
 本机一键调试（前后端同时启动）：
 
@@ -59,7 +62,7 @@ npm run dev
 说明：
 - 开发地址：`http://127.0.0.1:5173`
 - 已配置 `/api` 代理到 `http://127.0.0.1:8080`
-- 功能包含：登录、扫描目录、图片墙、下滑自动加载、按天/周/月/年分组、弹层浏览（上一张/下一张/缩放）
+- 功能包含：登录、扫描目录、图片墙、下滑自动加载、按天/周/月/年分组、地图点位聚合浏览、弹层浏览（上一张/下一张/缩放）
 
 ## 3. Web 管理端（嵌入 Rust 可执行程序）
 
