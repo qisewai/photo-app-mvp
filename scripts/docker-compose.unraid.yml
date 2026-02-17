@@ -1,0 +1,31 @@
+services:
+  photo-app:
+    image: ${PHOTO_APP_IMAGE:-photo-app-mvp:unraid}
+    container_name: photo-app
+    restart: unless-stopped
+    ports:
+      - "${PHOTO_APP_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PHOTO_BIND_ADDR: "0.0.0.0:8080"
+      PHOTO_DB_PATH: "/data/db/photo.db"
+      PHOTO_PREVIEW_CACHE_DIR: "/data/preview_cache"
+      PHOTO_ROOT_DIR: "/photos"
+      PHOTO_ADMIN_USER: ${PHOTO_ADMIN_USER:-admin}
+      PHOTO_ADMIN_PASS: ${PHOTO_ADMIN_PASS:-admin123}
+      PHOTO_PUBLIC_USER: ${PHOTO_PUBLIC_USER:-public}
+      PHOTO_PUBLIC_PASS: ${PHOTO_PUBLIC_PASS:-public123}
+      PHOTO_PREVIEW_CONCURRENCY: ${PHOTO_PREVIEW_CONCURRENCY:-4}
+      PHOTO_SCAN_TICK_SECS: ${PHOTO_SCAN_TICK_SECS:-10}
+      PHOTO_SCAN_DEFAULT_INTERVAL_SECS: ${PHOTO_SCAN_DEFAULT_INTERVAL_SECS:-600}
+    volumes:
+      # 应用数据（数据库、缓存）持久化目录。
+      - ${PHOTO_DATA_DIR:-/mnt/user/appdata/photo-app}:/data
+      # 照片目录（建议只读挂载）。
+      - ${PHOTO_HOST_DIR:-/mnt/user/photos}:/photos:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

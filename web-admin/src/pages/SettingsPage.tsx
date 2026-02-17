@@ -80,6 +80,8 @@ export function SettingsPage() {
     return dayjs.unix(nextScanAt).format("YYYY-MM-DD HH:mm:ss");
   }, [scanSettingQuery.data?.next_scan_at]);
 
+  const hasVips = (heicQuery.data?.tools ?? []).includes("vipsthumbnail");
+
   const handleAddRoot = useCallback(async () => {
     const path = newRootPath.trim();
     if (!path) {
@@ -209,21 +211,21 @@ export function SettingsPage() {
 
       <Card className="page-card" bordered={false}>
         <Divider orientation="left" plain>
-          HEIC 环境检测
+          缩略图引擎检测
         </Divider>
 
         {heicQuery.data ? (
           <Alert
             showIcon
-            type={heicQuery.data.available ? "success" : "warning"}
+            type={hasVips ? "success" : "warning"}
             message={
-              heicQuery.data.available
-                ? `HEIC 转码工具可用：${heicQuery.data.tools.join(", ")}`
-                : "HEIC 转码工具未安装（magick/convert/ffmpeg/heif-convert/vipsthumbnail）"
+              hasVips
+                ? `已启用 libvips（vipsthumbnail）缩略图加速，可用工具：${heicQuery.data.tools.join(", ")}`
+                : `未检测到 vipsthumbnail，预览图接口将报错。请先安装 vipsthumbnail。当前可用工具：${heicQuery.data.tools.join(", ") || "无"}`
             }
           />
         ) : (
-          <Typography.Text type="secondary">正在检测 HEIC 转码工具...</Typography.Text>
+          <Typography.Text type="secondary">正在检测缩略图引擎...</Typography.Text>
         )}
       </Card>
     </div>

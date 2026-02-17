@@ -353,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
         .clamp(MIN_SCAN_INTERVAL_SECS, MAX_SCAN_INTERVAL_SECS);
 
     let db_path_buf = PathBuf::from(db_path);
+    let preview_cache_dir_buf = resolve_absolute_path(&PathBuf::from(preview_cache_dir))?;
     init_db(&db_path_buf)?;
 
     let bootstrap = ensure_bootstrap_users(
@@ -365,11 +366,11 @@ async fn main() -> anyhow::Result<()> {
         default_scan_interval_secs,
     )?;
 
-    std::fs::create_dir_all(&preview_cache_dir)?;
+    std::fs::create_dir_all(&preview_cache_dir_buf)?;
 
     let state = AppState {
         db_path: db_path_buf,
-        preview_cache_dir: PathBuf::from(preview_cache_dir),
+        preview_cache_dir: preview_cache_dir_buf,
         preview_workers: Arc::new(Semaphore::new(preview_concurrency)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         token_seq: Arc::new(AtomicU64::new(1)),
@@ -686,7 +687,7 @@ async fn admin_heic_tools(
     headers: HeaderMap,
 ) -> Result<Json<HeicToolStatusResponse>, (StatusCode, String)> {
     require_login(&headers, &state).await?;
-    let tools = available_heic_tools();
+    let tools = available_preview_tools();
     Ok(Json(HeicToolStatusResponse {
         available: !tools.is_empty(),
         tools,
@@ -1681,66 +1682,34 @@ async fn read_preview_photo(
         return Ok(build_not_modified_response(&etag));
     }
 
-    if is_heic_file(&canonical_file) {
-        let source_file = canonical_file.clone();
-        let cache_dir = state.preview_cache_dir.clone();
-        let max_edge = size.max_edge();
-        let cache_tag = size.cache_tag().to_string();
-        let _permit = acquire_preview_permit(state).await?;
-
-        let preview_result = tokio::task::spawn_blocking(move || {
-            generate_heic_preview(&source_file, &cache_dir, max_edge, &cache_tag)
-        })
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("HEIC 预览任务失败: {e}"),
-            )
-        })?;
-
-        match preview_result {
-            Ok(bytes) => {
-                let response = ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response();
-                return Ok(attach_image_cache_headers(response, &etag));
-            }
-            Err(e) => {
-                // 转码失败时回退原始文件，避免整块空白。
-                eprintln!("HEIC 转码失败，回退原始文件: {e}");
-            }
-        }
-    }
-
     let source_file = canonical_file.clone();
     let cache_dir = state.preview_cache_dir.clone();
     let max_edge = size.max_edge();
     let cache_tag = size.cache_tag().to_string();
     let _permit = acquire_preview_permit(state).await?;
 
-    let preview_result = tokio::task::spawn_blocking(move || {
-        generate_raster_preview(&source_file, &cache_dir, max_edge, &cache_tag)
+    // 仅使用 vipsthumbnail 生成预览图，不再回退到其他转换器。
+    let preview_result = tokio::task::spawn_blocking({
+        let source_file = source_file.clone();
+        let cache_dir = cache_dir.clone();
+        let cache_tag = cache_tag.clone();
+        move || generate_vips_preview(&source_file, &cache_dir, max_edge, &cache_tag)
     })
     .await
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("普通图片预览任务失败: {e}"),
+            format!("vips 预览任务失败: {e}"),
         )
     })?;
-
-    if let Ok(bytes) = preview_result {
-        let response = ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response();
-        return Ok(attach_image_cache_headers(response, &etag));
-    }
-
-    let bytes = tokio::fs::read(&canonical_file).await.map_err(|e| {
+    let bytes = preview_result.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("读取文件失败: {e}"),
+            format!("vipsthumbnail 生成预览失败: {e}"),
         )
     })?;
-    let mime = mime_guess::from_path(&canonical_file).first_or_octet_stream();
-    let response = ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response();
+
+    let response = ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response();
     Ok(attach_image_cache_headers(response, &etag))
 }
 
@@ -1832,15 +1801,7 @@ async fn resolve_indexed_photo_path(
     Ok(canonical)
 }
 
-fn is_heic_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(|v| v.to_ascii_lowercase());
-    matches!(ext.as_deref(), Some("heic") | Some("heif"))
-}
-
-fn generate_heic_preview(
+fn generate_vips_preview(
     source_file: &Path,
     cache_dir: &Path,
     max_edge: u32,
@@ -1862,137 +1823,32 @@ fn generate_heic_preview(
         .unwrap_or(0)
         .hash(&mut hasher);
     let key = hasher.finish();
-
-    let cache_file = cache_dir.join(format!("{key:x}.jpg"));
+    let cache_file = resolve_absolute_path(&cache_dir.join(format!("{key:x}.jpg")))?;
+    if let Some(parent) = cache_file.parent() {
+        // 兜底确保输出目录始终存在，避免 vipsthumbnail 写文件失败。
+        std::fs::create_dir_all(parent)?;
+    }
     if cache_file.exists() {
         return Ok(std::fs::read(cache_file)?);
     }
 
-    if run_magick_convert(source_file, &cache_file, max_edge)
-        || run_legacy_convert(source_file, &cache_file, max_edge)
-        || run_ffmpeg_convert(source_file, &cache_file, max_edge)
-        || run_heif_convert(source_file, &cache_file)
-        || run_vips_convert(source_file, &cache_file, max_edge)
-    {
+    if !command_exists("vipsthumbnail") {
+        return Err(anyhow!(
+            "未检测到 vipsthumbnail，请先安装 libvips-tools 或等效命令"
+        ));
+    }
+
+    if run_vips_convert(source_file, &cache_file, max_edge) {
         return Ok(std::fs::read(cache_file)?);
     }
 
-    let tools = available_heic_tools();
-    if tools.is_empty() {
-        Err(anyhow!(
-            "未找到可用 HEIC 转换器，请安装 magick、convert、ffmpeg、heif-convert 或 vipsthumbnail"
-        ))
-    } else {
-        Err(anyhow!("HEIC 转码失败，可用工具: {}", tools.join(", ")))
-    }
-}
-
-fn generate_raster_preview(
-    source_file: &Path,
-    cache_dir: &Path,
-    max_edge: u32,
-    cache_tag: &str,
-) -> anyhow::Result<Vec<u8>> {
-    use image::codecs::jpeg::JpegEncoder;
-    use image::imageops::FilterType;
-
-    std::fs::create_dir_all(cache_dir)?;
-    let metadata = std::fs::metadata(source_file)?;
-    let mut hasher = DefaultHasher::new();
-    cache_tag.hash(&mut hasher);
-    max_edge.hash(&mut hasher);
-    source_file.to_string_lossy().hash(&mut hasher);
-    metadata.len().hash(&mut hasher);
-    metadata
-        .modified()
-        .ok()
-        .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
-        .map(|v| v.as_secs())
-        .unwrap_or(0)
-        .hash(&mut hasher);
-    let key = hasher.finish();
-    let cache_file = cache_dir.join(format!("{key:x}.jpg"));
-    if cache_file.exists() {
-        return Ok(std::fs::read(cache_file)?);
-    }
-
-    let reader = image::ImageReader::open(source_file)?.with_guessed_format()?;
-    let image = reader.decode()?;
-    let resized = image.resize(max_edge, max_edge, FilterType::Lanczos3);
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = JpegEncoder::new_with_quality(&mut bytes, 86);
-        encoder.encode_image(&resized)?;
-    }
-
-    std::fs::write(&cache_file, &bytes)?;
-    Ok(bytes)
-}
-
-fn run_magick_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bool {
-    let _ = std::fs::remove_file(output_file);
-    Command::new("magick")
-        .arg(source_file)
-        .arg("-auto-orient")
-        .arg("-thumbnail")
-        .arg(format!("{max_edge}x{max_edge}>"))
-        .arg("-quality")
-        .arg("88")
-        .arg(output_file)
-        .status()
-        .map(|s| s.success() && output_file.exists())
-        .unwrap_or(false)
-}
-
-fn run_legacy_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bool {
-    let _ = std::fs::remove_file(output_file);
-    Command::new("convert")
-        .arg(source_file)
-        .arg("-auto-orient")
-        .arg("-thumbnail")
-        .arg(format!("{max_edge}x{max_edge}>"))
-        .arg("-quality")
-        .arg("88")
-        .arg(output_file)
-        .status()
-        .map(|s| s.success() && output_file.exists())
-        .unwrap_or(false)
-}
-
-fn run_ffmpeg_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bool {
-    let _ = std::fs::remove_file(output_file);
-    Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(source_file)
-        .arg("-vf")
-        .arg(format!(
-            "scale='if(gt(iw,ih),min(iw,{m}),-2)':'if(gt(ih,iw),min(ih,{m}),-2)'",
-            m = max_edge
-        ))
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-q:v")
-        .arg("2")
-        .arg(output_file)
-        .status()
-        .map(|s| s.success() && output_file.exists())
-        .unwrap_or(false)
-}
-
-fn run_heif_convert(source_file: &Path, output_file: &Path) -> bool {
-    let _ = std::fs::remove_file(output_file);
-    Command::new("heif-convert")
-        .arg(source_file)
-        .arg(output_file)
-        .status()
-        .map(|s| s.success() && output_file.exists())
-        .unwrap_or(false)
+    Err(anyhow!("vipsthumbnail 执行失败，无法生成预览图"))
 }
 
 fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bool {
+    if let Some(parent) = output_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let _ = std::fs::remove_file(output_file);
     let output = format!("{}[Q=88]", output_file.to_string_lossy());
     Command::new("vipsthumbnail")
@@ -2006,24 +1862,24 @@ fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bo
         .unwrap_or(false)
 }
 
-fn available_heic_tools() -> Vec<String> {
-    let mut tools = Vec::new();
-    for tool in [
-        "magick",
-        "convert",
-        "ffmpeg",
-        "heif-convert",
-        "vipsthumbnail",
-    ] {
-        if command_exists(tool) {
-            tools.push(tool.to_string());
-        }
+fn available_preview_tools() -> Vec<String> {
+    if command_exists("vipsthumbnail") {
+        vec!["vipsthumbnail".to_string()]
+    } else {
+        Vec::new()
     }
-    tools
 }
 
 fn command_exists(name: &str) -> bool {
     Command::new(name).arg("--version").status().is_ok() || Command::new(name).status().is_ok()
+}
+
+fn resolve_absolute_path(path: &Path) -> anyhow::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
 }
 
 async fn is_indexed_photo_path(

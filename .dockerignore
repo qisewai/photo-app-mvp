@@ -1,0 +1,13 @@
+.git
+.gitignore
+.pnpm-store
+node_modules
+web-admin/node_modules
+web-admin/dist
+backend/target
+backend/photo.db
+backend/preview_cache
+backend/data
+dist
+android
+*.log

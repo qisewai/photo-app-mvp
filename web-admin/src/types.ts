@@ -16,8 +16,8 @@ export interface AdminMeResponse {
 }
 
 export interface HeicToolStatusResponse {
-  available: boolean; // 是否检测到可用 HEIC 工具
-  tools: string[]; // 服务端已安装的工具列表
+  available: boolean; // 是否检测到可用预览工具（当前要求 vipsthumbnail）
+  tools: string[]; // 服务端已安装的预览工具列表
 }
 
 export interface ScanResponse {

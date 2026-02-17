@@ -1,0 +1,36 @@
+services:
+  photo-app:
+    container_name: photo-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: photo-app-mvp:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      # 建议按你的实际时区修改。
+      TZ: "Asia/Shanghai"
+      PHOTO_BIND_ADDR: "0.0.0.0:8080"
+      PHOTO_DB_PATH: "/data/db/photo.db"
+      PHOTO_PREVIEW_CACHE_DIR: "/data/preview_cache"
+      # 默认根目录，后台可继续添加多个目录并去重扫描。
+      PHOTO_ROOT_DIR: "/photos"
+      PHOTO_ADMIN_USER: "admin"
+      PHOTO_ADMIN_PASS: "请改成强密码"
+      PHOTO_PUBLIC_USER: "public"
+      PHOTO_PUBLIC_PASS: "请改成强密码"
+      PHOTO_PREVIEW_CONCURRENCY: "4"
+      PHOTO_SCAN_TICK_SECS: "10"
+      PHOTO_SCAN_DEFAULT_INTERVAL_SECS: "600"
+    volumes:
+      # 持久化数据库、缓存和日志。
+      - /mnt/user/appdata/photo-app:/data
+      # 挂载你的照片目录（只读更安全）。
+      - /mnt/user/photo:/photos:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
