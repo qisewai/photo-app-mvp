@@ -235,13 +235,30 @@ body {
   height: 180px !important;
 }
 
+.gallery-card .ant-card-body {
+  padding-top: 12px;
+}
+
+.gallery-toolbar-compact {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.gallery-group-select {
+  width: 132px;
+}
+
 .photo-wall {
   display: grid;
   gap: 12px;
+  position: relative;
+  padding-right: 52px;
 }
 
 .photo-wall-viewport {
-  height: min(72vh, 980px);
+  height: min(80vh, 1080px);
   overflow: auto;
   overflow-x: hidden;
   border-radius: 12px;
@@ -256,10 +273,35 @@ body {
   position: absolute;
   inset: 0 auto auto 0;
   width: 100%;
-  display: grid;
+  display: block;
   align-items: start;
   will-change: transform;
   contain: layout paint;
+}
+
+.photo-grid-row-cards {
+  display: grid;
+  align-items: start;
+}
+
+.photo-group-marker {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: #0f172a;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 6px 2px;
+  user-select: none;
+}
+
+.photo-group-marker-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
 }
 
 .photo-card {
@@ -334,6 +376,61 @@ body {
   padding: 8px 0;
 }
 
+.photo-date-progress {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 40px;
+  width: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.photo-date-rail {
+  position: relative;
+  width: 6px;
+  height: 92%;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #dbeafe 0%, #bfdbfe 100%);
+  cursor: pointer;
+}
+
+.photo-date-dot {
+  position: absolute;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border: 0;
+  border-radius: 999px;
+  background: #3b82f6;
+  transform: translate(-50%, -50%);
+  padding: 0;
+}
+
+.photo-date-dot.is-active {
+  width: 11px;
+  height: 11px;
+  background: #1d4ed8;
+}
+
+.photo-date-dot.is-hovered {
+  box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.18);
+}
+
+.photo-date-tooltip {
+  position: absolute;
+  right: 14px;
+  transform: translateY(-50%);
+  background: rgba(15, 23, 42, 0.9);
+  color: #e2e8f0;
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .photo-viewer-modal .ant-modal-content {
   background: rgba(255, 255, 255, 0.97);
 }
@@ -406,6 +503,18 @@ body {
 
   .page-row {
     grid-template-columns: 1fr;
+  }
+
+  .photo-wall {
+    padding-right: 0;
+  }
+
+  .photo-wall-viewport {
+    height: min(72vh, 920px);
+  }
+
+  .photo-date-progress {
+    display: none;
   }
 
   .create-user-row {

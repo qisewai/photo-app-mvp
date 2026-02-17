@@ -41,6 +41,13 @@ cargo run
 - `GET /api/v1/admin/preview?path=/absolute/path/to/image.heic&token=...`（缩略图/预览图，优先 JPEG）
 - `GET /api/v1/admin/heic-tools`（查看服务端可用预览工具）
 
+本机一键调试（前后端同时启动）：
+
+```bash
+cd /home/ning/photo-app-mvp
+./scripts/dev_local.sh
+```
+
 ## 2. Web 管理端开发模式
 
 ```bash

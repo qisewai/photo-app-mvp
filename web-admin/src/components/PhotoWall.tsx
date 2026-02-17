@@ -1,8 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import type { PhotoGroupMode, PhotoItem } from "../types";
-import { formatGroupLabel } from "../utils/grouping";
+import { getGroupMeta } from "../utils/grouping";
 import { PhotoCard } from "./PhotoCard";
 
 interface PhotoWallProps {
@@ -17,6 +17,26 @@ interface PhotoWallProps {
 }
 
 const OVERSCAN_ROWS = 6;
+const MARKER_HEIGHT = 34;
+
+interface RowMarker {
+  key: string; // 分组唯一键
+  label: string; // 分组显示文案
+}
+
+interface WallRow {
+  key: string; // 行唯一键
+  itemIndices: number[]; // 行内图片索引列表
+  marker: RowMarker | null; // 仅首行展示分组时间节点
+  size: number; // 虚拟行估算高度（含底部 gap）
+}
+
+interface TimelineMarker {
+  key: string; // 与分组键保持一致
+  label: string; // 时间文本
+  offset: number; // 在虚拟列表中的滚动偏移
+  ratio: number; // 在总高度中的比例位置
+}
 
 function PhotoWallImpl({
   photos,
@@ -31,6 +51,9 @@ function PhotoWallImpl({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [hoveredTimelineKey, setHoveredTimelineKey] = useState<string | null>(null);
 
   // 监听容器宽度，驱动网格列数计算
   useEffect(() => {
@@ -55,7 +78,6 @@ function PhotoWallImpl({
   const gap = containerWidth > 0 && containerWidth < 640 ? 10 : 12;
   const minCardWidth = containerWidth > 0 && containerWidth < 640 ? 140 : 190;
   const columnCount = Math.max(1, Math.floor((Math.max(containerWidth, minCardWidth) + gap) / (minCardWidth + gap)));
-  const rowCount = Math.ceil(photos.length / columnCount);
 
   const cardWidth = useMemo(() => {
     if (containerWidth <= 0) {
@@ -66,19 +88,210 @@ function PhotoWallImpl({
 
   const metaHeight = groupMode === "none" ? 58 : 76;
   const rowHeight = Math.round(cardWidth * 0.75 + metaHeight + 2);
-  const rowSize = rowHeight + gap;
+  const markerHeight = groupMode === "none" ? 0 : MARKER_HEIGHT;
+  const fallbackRowSize = rowHeight + gap;
+
+  const rows = useMemo<WallRow[]>(() => {
+    if (photos.length === 0) {
+      return [];
+    }
+
+    const nextRows: WallRow[] = [];
+    let currentGroupKey = "";
+    let currentItemIndices: number[] = [];
+    let pendingMarker: RowMarker | null = null;
+
+    const pushRow = () => {
+      if (currentItemIndices.length === 0) {
+        return;
+      }
+      const size = rowHeight + gap + (pendingMarker ? markerHeight : 0);
+      nextRows.push({
+        key: `${currentItemIndices[0]}-${currentItemIndices[currentItemIndices.length - 1]}`,
+        itemIndices: currentItemIndices,
+        marker: pendingMarker,
+        size,
+      });
+      currentItemIndices = [];
+      pendingMarker = null;
+    };
+
+    for (const [index, item] of photos.entries()) {
+      const groupMeta = getGroupMeta(groupMode, item.modified_ts);
+      const isNewGroup = groupMeta.key !== currentGroupKey;
+
+      if (isNewGroup) {
+        pushRow();
+        currentGroupKey = groupMeta.key;
+        pendingMarker =
+          groupMode === "none"
+            ? null
+            : {
+                key: currentGroupKey,
+                label: groupMeta.label,
+              };
+      } else if (currentItemIndices.length >= columnCount) {
+        pushRow();
+      }
+
+      currentItemIndices.push(index);
+    }
+
+    pushRow();
+    return nextRows;
+  }, [columnCount, gap, groupMode, markerHeight, photos, rowHeight]);
+
+  const rowCount = rows.length;
+
+  const rowOffsets = useMemo(() => {
+    const offsets = new Array<number>(rows.length);
+    let current = 0;
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (!row) {
+        continue;
+      }
+      offsets[index] = current;
+      current += row.size;
+    }
+    return { offsets, totalSize: current };
+  }, [rows]);
+
+  const timelineMarkers = useMemo<TimelineMarker[]>(() => {
+    if (groupMode === "none" || rows.length === 0) {
+      return [];
+    }
+    const total = Math.max(1, rowOffsets.totalSize);
+    const points: TimelineMarker[] = [];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+      const row = rows[rowIndex];
+      const offset = rowOffsets.offsets[rowIndex] ?? 0;
+      if (!row?.marker) {
+        continue;
+      }
+      points.push({
+        key: row.marker.key,
+        label: row.marker.label,
+        offset,
+        ratio: offset / total,
+      });
+    }
+    return points;
+  }, [groupMode, rowOffsets.offsets, rowOffsets.totalSize, rows]);
+
+  const activeTimelineKey = useMemo(() => {
+    const first = timelineMarkers[0];
+    if (!first) {
+      return null;
+    }
+    let active = first.key;
+    for (const marker of timelineMarkers) {
+      if (marker.offset <= scrollTop + 1) {
+        active = marker.key;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }, [scrollTop, timelineMarkers]);
+
+  const hoveredTimeline = useMemo(() => {
+    if (!hoveredTimelineKey) {
+      return null;
+    }
+    return timelineMarkers.find((item) => item.key === hoveredTimelineKey) ?? null;
+  }, [hoveredTimelineKey, timelineMarkers]);
+
+  const findNearestMarker = useCallback(
+    (ratio: number) => {
+      const first = timelineMarkers[0];
+      if (!first) {
+        return null;
+      }
+      let nearest = first;
+      let minDistance = Math.abs(nearest.ratio - ratio);
+      for (let index = 1; index < timelineMarkers.length; index += 1) {
+        const marker = timelineMarkers[index];
+        if (!marker) {
+          continue;
+        }
+        const distance = Math.abs(marker.ratio - ratio);
+        if (distance < minDistance) {
+          nearest = marker;
+          minDistance = distance;
+        }
+      }
+      return nearest;
+    },
+    [timelineMarkers]
+  );
+
+  const handleTimelineMove = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (rect.height <= 0) {
+        return;
+      }
+      const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+      const marker = findNearestMarker(ratio);
+      setHoveredTimelineKey(marker?.key ?? null);
+    },
+    [findNearestMarker]
+  );
+
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => viewportRef.current,
-    estimateSize: () => rowSize,
+    estimateSize: (index) => rows[index]?.size ?? fallbackRowSize,
     overscan: OVERSCAN_ROWS,
   });
   const virtualRows = rowVirtualizer.getVirtualItems();
 
+  const scrollToMarker = useCallback(
+    (marker: TimelineMarker) => {
+      rowVirtualizer.scrollToOffset(marker.offset, { align: "start" });
+    },
+    [rowVirtualizer]
+  );
+
+  const handleTimelineClick = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (rect.height <= 0) {
+        return;
+      }
+      const ratio = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+      const marker = findNearestMarker(ratio);
+      if (!marker) {
+        return;
+      }
+      setHoveredTimelineKey(marker.key);
+      scrollToMarker(marker);
+    },
+    [findNearestMarker, scrollToMarker]
+  );
+
   // 行高估算变化时，通知虚拟列表重新测量
   useEffect(() => {
     rowVirtualizer.measure();
-  }, [rowSize, rowVirtualizer]);
+  }, [rowVirtualizer, rows]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) {
+      return;
+    }
+
+    const handleScroll = () => {
+      setScrollTop(viewport.scrollTop);
+      setViewportHeight(viewport.clientHeight);
+    };
+    handleScroll();
+    viewport.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener("scroll", handleScroll);
+    };
+  }, [rowCount]);
 
   useEffect(() => {
     const lastRow = virtualRows[virtualRows.length - 1];
@@ -90,16 +303,22 @@ function PhotoWallImpl({
     }
   }, [hasNextPage, isFetchingNextPage, onLoadMore, rowCount, virtualRows]);
 
+  const showInfiniteHint = useMemo(() => {
+    if (!hasNextPage && !isFetchingNextPage) {
+      return false;
+    }
+    const totalHeight = rowVirtualizer.getTotalSize();
+    const threshold = Math.max(120, rowHeight);
+    return scrollTop + viewportHeight >= totalHeight - threshold;
+  }, [hasNextPage, isFetchingNextPage, rowHeight, rowVirtualizer, scrollTop, viewportHeight]);
+
   if (photos.length === 0) {
     return <div className="photo-empty">暂无图片，先执行一次目录扫描。</div>;
   }
 
   return (
     <div className="photo-wall" ref={wrapperRef}>
-      <div
-        className="photo-wall-viewport"
-        ref={viewportRef}
-      >
+      <div className="photo-wall-viewport" ref={viewportRef}>
         <div
           className="photo-wall-inner"
           style={{
@@ -107,8 +326,11 @@ function PhotoWallImpl({
           }}
         >
           {virtualRows.map((row) => {
-            const start = row.index * columnCount;
-            const rowItems = photos.slice(start, Math.min(start + columnCount, photos.length));
+            const rowMeta = rows[row.index];
+            if (!rowMeta) {
+              return null;
+            }
+            const visualHeight = rowMeta.size - gap;
 
             return (
               <div
@@ -116,34 +338,85 @@ function PhotoWallImpl({
                 className="photo-grid-row"
                 style={{
                   transform: `translateY(${row.start}px)`,
-                  gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
-                  columnGap: `${gap}px`,
-                  height: rowHeight,
+                  height: visualHeight,
                 }}
               >
-                {rowItems.map((item, offset) => {
-                  const index = start + offset;
-                  return (
-                    <PhotoCard
-                      key={item.id}
-                      item={item}
-                      index={index}
-                      groupLabel={formatGroupLabel(groupMode, item.modified_ts)}
-                      buildPreviewUrl={buildPreviewUrl}
-                      buildRawUrl={buildRawUrl}
-                      onOpen={onOpenPhoto}
-                    />
-                  );
-                })}
+                {rowMeta.marker && (
+                  <div className="photo-group-marker" title={rowMeta.marker.label}>
+                    <span className="photo-group-marker-dot" />
+                    <span>{rowMeta.marker.label}</span>
+                  </div>
+                )}
+                <div
+                  className="photo-grid-row-cards"
+                  style={{
+                    gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+                    columnGap: `${gap}px`,
+                  }}
+                >
+                  {rowMeta.itemIndices.map((itemIndex) => {
+                    const item = photos[itemIndex];
+                    if (!item) {
+                      return null;
+                    }
+                    return (
+                      <PhotoCard
+                        key={item.id}
+                        item={item}
+                        index={itemIndex}
+                        groupLabel={null}
+                        buildPreviewUrl={buildPreviewUrl}
+                        buildRawUrl={buildRawUrl}
+                        onOpen={onOpenPhoto}
+                      />
+                    );
+                  })}
+                </div>
               </div>
             );
           })}
         </div>
       </div>
 
-      <div className="infinite-sentinel">
-        {isFetchingNextPage ? "正在加载更多图片..." : hasNextPage ? "继续下滑加载更多" : "已加载全部图片"}
-      </div>
+      {showInfiniteHint && (
+        <div className="infinite-sentinel">
+          {isFetchingNextPage ? "正在加载更多图片..." : "继续下滑加载更多"}
+        </div>
+      )}
+
+      {timelineMarkers.length > 0 && (
+        <div className="photo-date-progress">
+          <div
+            className="photo-date-rail"
+            onMouseMove={handleTimelineMove}
+            onMouseLeave={() => setHoveredTimelineKey(null)}
+            onClick={handleTimelineClick}
+          >
+            {timelineMarkers.map((marker) => (
+              <button
+                key={marker.key}
+                type="button"
+                className={`photo-date-dot${activeTimelineKey === marker.key ? " is-active" : ""}${
+                  hoveredTimelineKey === marker.key ? " is-hovered" : ""
+                }`}
+                style={{ top: `${marker.ratio * 100}%` }}
+                title={marker.label}
+                aria-label={`定位到 ${marker.label}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setHoveredTimelineKey(marker.key);
+                  scrollToMarker(marker);
+                }}
+              />
+            ))}
+            {hoveredTimeline && (
+              <div className="photo-date-tooltip" style={{ top: `${hoveredTimeline.ratio * 100}%` }}>
+                {hoveredTimeline.label}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

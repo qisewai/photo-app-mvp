@@ -5,12 +5,12 @@ import type { PhotoGroup, PhotoGroupMode, PhotoItem } from "../types";
 
 dayjs.extend(isoWeek);
 
-function createGroupMeta(mode: PhotoGroupMode, item: PhotoItem): { key: string; label: string } {
+export function getGroupMeta(mode: PhotoGroupMode, ts: number): { key: string; label: string } {
   if (mode === "none") {
     return { key: "all", label: "全部图片" };
   }
 
-  const time = dayjs.unix(item.modified_ts);
+  const time = dayjs.unix(ts);
 
   if (mode === "day") {
     return {
@@ -45,7 +45,7 @@ export function buildPhotoGroups(items: PhotoItem[], mode: PhotoGroupMode): Phot
   const map = new Map<string, PhotoGroup>();
 
   for (const item of items) {
-    const meta = createGroupMeta(mode, item);
+    const meta = getGroupMeta(mode, item.modified_ts);
     if (!map.has(meta.key)) {
       map.set(meta.key, {
         key: meta.key,
@@ -64,21 +64,7 @@ export function formatGroupLabel(mode: PhotoGroupMode, ts: number): string | nul
     return null;
   }
 
-  const time = dayjs.unix(ts);
-  if (mode === "day") {
-    return time.format("YYYY年MM月DD日");
-  }
-
-  if (mode === "week") {
-    const weekNo = time.isoWeek();
-    return `${time.isoWeekYear()}年第${weekNo}周`;
-  }
-
-  if (mode === "month") {
-    return time.format("YYYY年MM月");
-  }
-
-  return time.format("YYYY年");
+  return getGroupMeta(mode, ts).label;
 }
 
 export function formatPhotoTime(ts: number): string {

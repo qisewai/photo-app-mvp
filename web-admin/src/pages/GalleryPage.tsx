@@ -1,6 +1,5 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Button, Card, Segmented, Skeleton, Spin, Space } from "antd";
-import { ReloadOutlined } from "@ant-design/icons";
+import { Card, Select, Skeleton, Spin } from "antd";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { fetchAdminPhotos } from "../api/photoApi";
@@ -30,10 +29,9 @@ export function GalleryPage() {
 
   const [groupMode, setGroupMode] = useState<PhotoGroupMode>(readInitialGroupMode);
   const [viewer, setViewer] = useState<ViewerState>({ open: false, index: 0 });
-  const [refreshNonce, setRefreshNonce] = useState(0);
 
   const photosQuery = useInfiniteQuery({
-    queryKey: ["adminPhotos", token, refreshNonce],
+    queryKey: ["adminPhotos", token],
     enabled: Boolean(token),
     initialPageParam: 1,
     queryFn: ({ pageParam }) => fetchAdminPhotos(token, Number(pageParam), PAGE_SIZE),
@@ -96,33 +94,26 @@ export function GalleryPage() {
 
   return (
     <div className="admin-page-grid">
-      <Card className="page-card" bordered={false}>
-        <div className="page-row">
-          <Space size="middle" wrap>
-            <span className="label">分组方式</span>
-            <Segmented
-              value={groupMode}
-              options={[
-                { label: "不分组", value: "none" },
-                { label: "按天", value: "day" },
-                { label: "按周", value: "week" },
-                { label: "按月", value: "month" },
-                { label: "按年", value: "year" },
-              ]}
-              onChange={(value) => {
-                const next = value as PhotoGroupMode;
-                setGroupMode(next);
-                localStorage.setItem(GROUP_MODE_KEY, next);
-              }}
-            />
-          </Space>
-          <Button icon={<ReloadOutlined />} onClick={() => setRefreshNonce((v) => v + 1)}>
-            刷新图库
-          </Button>
+      <Card bordered={false} className="page-card gallery-card">
+        <div className="gallery-toolbar-compact">
+          <span className="label">分组</span>
+          <Select
+            className="gallery-group-select"
+            value={groupMode}
+            options={[
+              { label: "不分组", value: "none" },
+              { label: "按天", value: "day" },
+              { label: "按周", value: "week" },
+              { label: "按月", value: "month" },
+              { label: "按年", value: "year" },
+            ]}
+            onChange={(value) => {
+              const next = value as PhotoGroupMode;
+              setGroupMode(next);
+              localStorage.setItem(GROUP_MODE_KEY, next);
+            }}
+          />
         </div>
-      </Card>
-
-      <Card bordered={false} className="page-card">
         <Spin spinning={photosQuery.isLoading} tip="正在加载图片...">
           {photosQuery.isLoading ? (
             <div className="wall-skeleton">
