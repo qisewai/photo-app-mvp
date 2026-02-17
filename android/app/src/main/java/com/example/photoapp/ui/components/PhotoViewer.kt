@@ -63,8 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
-import com.example.photoapp.data.ApiConfig
-import com.example.photoapp.data.PhotoItem
+import com.example.photoapp.data.api.ApiConfig
+import com.example.photoapp.data.model.PhotoItem
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -79,7 +79,8 @@ fun ImmersivePhotoViewer(
     photos: List<PhotoItem>,
     startIndex: Int,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    adminToken: String? = null // 管理员 token，存在时走管理员图片接口
 ) {
     val pagerState = rememberPagerState(
         initialPage = startIndex,
@@ -115,7 +116,8 @@ fun ImmersivePhotoViewer(
                 val photo = photos[page]
                 ZoomableImage(
                     photo = photo,
-                    onTap = { controlsVisible = !controlsVisible }
+                    onTap = { controlsVisible = !controlsVisible },
+                    adminToken = adminToken
                 )
             }
 
@@ -129,7 +131,7 @@ fun ImmersivePhotoViewer(
                 ViewerTopBar(
                     currentIndex = pagerState.currentPage + 1,
                     totalCount = photos.size,
-                    photoName = photos.getOrNull(pagerState.currentPage)?.file_name ?: "",
+                    photoName = photos.getOrNull(pagerState.currentPage)?.fileName ?: "",
                     onClose = onDismiss,
                     modifier = Modifier.statusBarsPadding()
                 )
@@ -198,7 +200,8 @@ fun ImmersivePhotoViewer(
 private fun ZoomableImage(
     photo: PhotoItem,
     onTap: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    adminToken: String? = null // 管理员 token，存在时走管理员图片接口
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -230,8 +233,12 @@ private fun ZoomableImage(
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
-            model = ApiConfig.rawPhotoUrl(photo.path),
-            contentDescription = photo.file_name,
+            model = if (adminToken.isNullOrBlank()) {
+                ApiConfig.buildRawPhotoUrl(photo.path)
+            } else {
+                ApiConfig.buildAdminRawPhotoUrl(photo.path, adminToken)
+            },
+            contentDescription = photo.fileName,
             contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxSize()
@@ -423,11 +430,11 @@ private fun ViewerBottomBar(
  * 格式化照片信息
  */
 private fun formatPhotoInfo(photo: PhotoItem): String {
-    val date = Instant.ofEpochSecond(photo.modified_ts)
+    val date = Instant.ofEpochSecond(photo.modifiedTs)
         .atZone(ZoneId.systemDefault())
         .toLocalDateTime()
         .format(DateTimeFormatter.ofPattern("yyyy年MM月dd日 HH:mm"))
-    val size = formatFileSize(photo.file_size)
+    val size = formatFileSize(photo.fileSize)
     return "$date · $size"
 }
 

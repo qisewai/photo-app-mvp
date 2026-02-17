@@ -1,0 +1,262 @@
+package com.example.photoapp.data.model
+
+import com.google.gson.annotations.SerializedName
+
+/**
+ * 管理员登录请求
+ */
+data class AdminLoginRequest(
+    val username: String,
+    val password: String
+)
+
+/**
+ * 管理员登录响应
+ */
+data class AdminLoginResponse(
+    val token: String,
+    @SerializedName("expires_at") val expiresAt: Long
+)
+
+/**
+ * 当前用户信息响应
+ */
+data class AdminMeResponse(
+    @SerializedName("user_id") val userId: Long,
+    val username: String,
+    @SerializedName("is_admin") val isAdmin: Boolean,
+    @SerializedName("expires_at") val expiresAt: Long
+)
+
+/**
+ * HEIC 工具状态
+ */
+data class HeicToolStatusResponse(
+    val available: Boolean,
+    val tools: List<String>
+)
+
+/**
+ * 扫描响应
+ */
+data class ScanResponse(
+    @SerializedName("scanned_files") val scannedFiles: Int,
+    @SerializedName("image_files") val imageFiles: Int
+)
+
+/**
+ * 扫描任务
+ */
+data class ScanJobItem(
+    @SerializedName("job_id") val jobId: String,
+    @SerializedName("user_id") val userId: Long,
+    val trigger: String, // "manual" | "auto"
+    val status: String, // "queued" | "running" | "success" | "failed" | "stopped"
+    @SerializedName("root_path") val rootPath: String?,
+    @SerializedName("queued_at") val queuedAt: Long,
+    @SerializedName("started_at") val startedAt: Long?,
+    @SerializedName("finished_at") val finishedAt: Long?,
+    @SerializedName("current_file") val currentFile: String?,
+    @SerializedName("scanned_files") val scannedFiles: Int,
+    @SerializedName("image_files") val imageFiles: Int,
+    @SerializedName("indexed_files") val indexedFiles: Int,
+    @SerializedName("updated_files") val updatedFiles: Int,
+    @SerializedName("removed_files") val removedFiles: Int,
+    @SerializedName("deduped_files") val dedupedFiles: Int,
+    @SerializedName("stop_requested") val stopRequested: Boolean,
+    @SerializedName("stop_requested_at") val stopRequestedAt: Long?,
+    @SerializedName("error_message") val errorMessage: String?
+) {
+    fun isActive(): Boolean = status == "queued" || status == "running"
+    fun isSuccess(): Boolean = status == "success"
+    fun isFailed(): Boolean = status == "failed" || status == "stopped"
+}
+
+/**
+ * 照片条目 - 更新与后端一致
+ */
+data class PhotoItem(
+    val id: Long,
+    @SerializedName("file_name") val fileName: String,
+    @SerializedName("file_size") val fileSize: Long,
+    @SerializedName("modified_ts") val modifiedTs: Long,
+    val path: String
+)
+
+/**
+ * 照片列表响应 - 更新与后端一致
+ */
+data class PhotoListResponse(
+    val page: Int,
+    @SerializedName("page_size") val pageSize: Int,
+    val items: List<PhotoItem>
+)
+
+/**
+ * 地理照片条目
+ */
+data class GeoPhotoItem(
+    val id: Long,
+    @SerializedName("file_name") val fileName: String,
+    @SerializedName("file_size") val fileSize: Long,
+    @SerializedName("modified_ts") val modifiedTs: Long,
+    val path: String,
+    val latitude: Double,
+    val longitude: Double
+)
+
+/**
+ * 地理照片响应
+ */
+data class GeoPhotoResponse(
+    val items: List<GeoPhotoItem>,
+    @SerializedName("total_in_bbox") val totalInBBox: Int,
+    val truncated: Boolean
+)
+
+/**
+ * 扫描目录
+ */
+data class RootItem(
+    val id: Long,
+    @SerializedName("root_path") val rootPath: String,
+    val enabled: Boolean,
+    @SerializedName("updated_at") val updatedAt: Long
+)
+
+/**
+ * 扫描目录创建请求
+ */
+data class RootCreateRequest(
+    @SerializedName("root_path") val rootPath: String
+)
+
+/**
+ * 扫描设置响应
+ */
+data class ScanSettingResponse(
+    val enabled: Boolean,
+    @SerializedName("interval_secs") val intervalSecs: Long,
+    @SerializedName("next_scan_at") val nextScanAt: Long
+)
+
+/**
+ * 扫描设置更新请求
+ */
+data class ScanSettingUpdateRequest(
+    val enabled: Boolean? = null,
+    @SerializedName("interval_secs") val intervalSecs: Long? = null
+)
+
+/**
+ * 用户条目
+ */
+data class UserItem(
+    val id: Long,
+    val username: String,
+    @SerializedName("is_admin") val isAdmin: Boolean,
+    @SerializedName("auto_scan_enabled") val autoScanEnabled: Boolean,
+    @SerializedName("scan_interval_secs") val scanIntervalSecs: Long
+)
+
+/**
+ * 用户创建请求
+ */
+data class UserCreateRequest(
+    val username: String,
+    val password: String,
+    @SerializedName("is_admin") val isAdmin: Boolean? = null
+)
+
+/**
+ * 密码更新请求
+ */
+data class PasswordUpdateRequest(
+    val password: String
+)
+
+/**
+ * 磁盘信息
+ */
+data class SystemDiskInfo(
+    val name: String,
+    @SerializedName("mount_point") val mountPoint: String,
+    @SerializedName("file_system") val fileSystem: String,
+    @SerializedName("total_bytes") val totalBytes: Long,
+    @SerializedName("available_bytes") val availableBytes: Long,
+    @SerializedName("used_bytes") val usedBytes: Long
+)
+
+/**
+ * 系统信息响应
+ */
+data class SystemInfoResponse(
+    val hostname: String,
+    @SerializedName("os_name") val osName: String,
+    @SerializedName("os_version") val osVersion: String,
+    @SerializedName("kernel_version") val kernelVersion: String,
+    @SerializedName("uptime_secs") val uptimeSecs: Long,
+    @SerializedName("cpu_cores") val cpuCores: Int,
+    @SerializedName("cpu_usage_percent") val cpuUsagePercent: Float,
+    @SerializedName("total_memory_bytes") val totalMemoryBytes: Long,
+    @SerializedName("used_memory_bytes") val usedMemoryBytes: Long,
+    @SerializedName("total_swap_bytes") val totalSwapBytes: Long,
+    @SerializedName("used_swap_bytes") val usedSwapBytes: Long,
+    @SerializedName("process_memory_bytes") val processMemoryBytes: Long,
+    @SerializedName("process_virtual_memory_bytes") val processVirtualMemoryBytes: Long,
+    @SerializedName("process_cpu_usage_percent") val processCpuUsagePercent: Float,
+    val disks: List<SystemDiskInfo>
+)
+
+/**
+ * 健康检查响应
+ */
+data class HealthResponse(
+    val status: String
+)
+
+/**
+ * 扫描请求
+ */
+data class ScanRequest(
+    @SerializedName("root_path") val rootPath: String? = null
+)
+
+/**
+ * 照片列表查询参数
+ */
+data class PhotoListQuery(
+    val page: Int = 1,
+    @SerializedName("page_size") val pageSize: Int = 30
+)
+
+/**
+ * 地图照片查询参数
+ */
+data class MapPhotoQuery(
+    @SerializedName("min_lng") val minLng: Double,
+    @SerializedName("min_lat") val minLat: Double,
+    @SerializedName("max_lng") val maxLng: Double,
+    @SerializedName("max_lat") val maxLat: Double,
+    val limit: Int? = null,
+    val zoom: Double? = null
+)
+
+/**
+ * 照片分组模式
+ */
+enum class GroupMode(val label: String) {
+    NONE("无"),
+    DAY("按天"),
+    WEEK("按周"),
+    MONTH("按月"),
+    YEAR("按年")
+}
+
+/**
+ * 预览尺寸
+ */
+enum class PreviewSize(val value: String) {
+    THUMB("thumb"),
+    VIEWER("viewer")
+}
