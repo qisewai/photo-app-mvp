@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -67,13 +68,6 @@ fun ScanJobsScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val scanJobs = viewModel.uiState.scanJobs
-
-    // 加载任务列表
-    LaunchedEffect(Unit) {
-        viewModel.loadScanJobs()
-    }
-
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -96,28 +90,39 @@ fun ScanJobsScreen(
                 )
             )
         },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { viewModel.startScan() },
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("新建任务")
-                }
-            }
-        }
     ) { paddingValues ->
+        ScanJobsContent(
+            viewModel = viewModel,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = paddingValues
+        )
+    }
+}
+
+/**
+ * 扫描任务内容区域（可嵌入主页面 tab）
+ */
+@Composable
+fun ScanJobsContent(
+    viewModel: PhotoViewModel,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues()
+) {
+    val scanJobs = viewModel.uiState.scanJobs
+
+    // 进入页面时刷新一次任务列表。
+    LaunchedEffect(Unit) {
+        viewModel.loadScanJobs()
+    }
+
+    Box(
+        modifier = modifier.fillMaxSize()
+    ) {
         if (scanJobs.isEmpty()) {
-            // 空状态
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(paddingValues),
+                    .padding(contentPadding),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -146,12 +151,94 @@ fun ScanJobsScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(paddingValues)
+                    .padding(contentPadding)
                     .padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 16.dp)
+                contentPadding = PaddingValues(vertical = 16.dp)
             ) {
                 items(scanJobs, key = { it.jobId }) { job ->
+                    ScanJobCard(
+                        job = job,
+                        onStop = { viewModel.stopScanJob(job.jobId) }
+                    )
+                }
+            }
+        }
+
+        FloatingActionButton(
+            onClick = { viewModel.startScan() },
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 16.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("新建任务")
+            }
+        }
+    }
+}
+
+/**
+ * 扫描任务区块（用于设置页内联展示）
+ */
+@Composable
+fun ScanJobsSection(
+    viewModel: PhotoViewModel,
+    modifier: Modifier = Modifier
+) {
+    val scanJobs = viewModel.uiState.scanJobs
+
+    // 设置页进入时同步加载任务数据。
+    LaunchedEffect(Unit) {
+        viewModel.loadScanJobs()
+    }
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "扫描任务",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row {
+                    IconButton(onClick = { viewModel.loadScanJobs() }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新任务")
+                    }
+                    IconButton(onClick = { viewModel.startScan() }) {
+                        Icon(Icons.Default.Add, contentDescription = "新建任务")
+                    }
+                }
+            }
+
+            if (scanJobs.isEmpty()) {
+                Text(
+                    text = "暂无扫描任务",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.outline
+                )
+            } else {
+                // 设置页仅展示最近任务，避免页面过长。
+                scanJobs.take(5).forEach { job ->
                     ScanJobCard(
                         job = job,
                         onStop = { viewModel.stopScanJob(job.jobId) }

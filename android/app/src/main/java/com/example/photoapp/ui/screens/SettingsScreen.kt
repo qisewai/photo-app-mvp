@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -81,16 +82,6 @@ fun SettingsScreen(
     onLogout: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val currentUser = viewModel.uiState.currentUser
-    val roots = viewModel.uiState.roots
-    val scanSettings = viewModel.uiState.scanSettings
-
-    // 加载数据
-    LaunchedEffect(Unit) {
-        viewModel.loadRoots()
-        viewModel.loadScanSettings()
-    }
-
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -115,45 +106,73 @@ fun SettingsScreen(
             )
         }
     ) { paddingValues ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 16.dp)
-        ) {
-            // 用户信息
-            item {
-                UserInfoCard(
-                    username = currentUser?.username ?: "未知用户",
-                    isAdmin = currentUser?.isAdmin ?: false
-                )
-            }
+        SettingsContent(
+            viewModel = viewModel,
+            onLogout = onLogout,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = paddingValues
+        )
+    }
+}
 
-            // 扫描目录
-            item {
-                RootsSection(
-                    roots = roots,
-                    onAddRoot = { path -> viewModel.addRoot(path) },
-                    onDeleteRoot = { id -> viewModel.deleteRoot(id) }
-                )
-            }
+/**
+ * 设置内容区域（可嵌入主页面 tab）
+ */
+@Composable
+fun SettingsContent(
+    viewModel: PhotoViewModel,
+    onLogout: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues()
+) {
+    val currentUser = viewModel.uiState.currentUser
+    val roots = viewModel.uiState.roots
+    val scanSettings = viewModel.uiState.scanSettings
 
-            // 扫描设置
-            item {
-                ScanSettingsSection(
-                    settings = scanSettings,
-                    onUpdateSettings = { enabled, interval ->
-                        viewModel.updateScanSettings(enabled, interval)
-                    }
-                )
-            }
+    // 进入设置页时拉取最新配置。
+    LaunchedEffect(Unit) {
+        viewModel.loadRoots()
+        viewModel.loadScanSettings()
+    }
 
-            // 退出登录
-            item {
-                LogoutButton(onLogout = onLogout)
-            }
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(contentPadding)
+            .padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(vertical = 16.dp)
+    ) {
+        item {
+            UserInfoCard(
+                username = currentUser?.username ?: "未知用户",
+                isAdmin = currentUser?.isAdmin ?: false
+            )
+        }
+
+        item {
+            RootsSection(
+                roots = roots,
+                onAddRoot = { path -> viewModel.addRoot(path) },
+                onDeleteRoot = { id -> viewModel.deleteRoot(id) }
+            )
+        }
+
+        item {
+            ScanSettingsSection(
+                settings = scanSettings,
+                onUpdateSettings = { enabled, interval ->
+                    viewModel.updateScanSettings(enabled, interval)
+                }
+            )
+        }
+
+        item {
+            ScanJobsSection(viewModel = viewModel)
+        }
+
+        item {
+            LogoutButton(onLogout = onLogout)
         }
     }
 }

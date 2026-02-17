@@ -30,6 +30,8 @@ enum class GroupMode(val label: String) {
  * 照片 UI 状态
  */
 data class PhotoUiState(
+    // 启动阶段是否已完成本地登录态恢复
+    val authInitialized: Boolean = false,
     val loading: Boolean = false,
     val loadingMore: Boolean = false,
     val photos: List<PhotoItem> = emptyList(),
@@ -66,6 +68,8 @@ class PhotoViewModel(
     init {
         viewModelScope.launch {
             restorePersistedState()
+            // 标记登录态恢复流程已完成，UI 可决定进入主界面或登录页。
+            uiState = uiState.copy(authInitialized = true)
             refresh()
         }
     }

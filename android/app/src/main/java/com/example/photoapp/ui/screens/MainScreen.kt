@@ -1,5 +1,8 @@
 package com.example.photoapp.ui.screens
 
+import android.app.Activity
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,33 +20,34 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -52,11 +56,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -79,7 +82,6 @@ import java.time.temporal.WeekFields
 import java.util.Locale
 
 private val GalleryBackground = Color(0xFF0B1118)
-private val ToolbarBackground = Color(0xFF111A24)
 private val SegmentedBackground = Color(0xCC151F2C)
 private val SegmentSelected = Color(0xFF2D3A4C)
 private val SegmentText = Color(0xFFD7DEE9)
@@ -91,202 +93,161 @@ private val SegmentText = Color(0xFFD7DEE9)
 fun PhotoApp(
     viewModel: PhotoViewModel = viewModel()
 ) {
-    // 当前页面：登录、图库、扫描任务、设置
-    var currentScreen by remember { mutableStateOf(Screen.Login) }
+    val uiState = viewModel.uiState
+    val context = LocalContext.current
+    // 应用级返回动作：直接结束 Activity。
+    val finishApp: () -> Unit = remember(context) {
+        { (context as? Activity)?.finish() }
+    }
+    // 记录上一次返回按键时间戳，用于“再按一次返回退出”。
+    var lastBackPressedAt by remember { mutableLongStateOf(0L) }
 
-    when (currentScreen) {
-        Screen.Main -> {
-            ModernPhotoScreen(
-                viewModel = viewModel,
-                onNavigateToLogin = { currentScreen = Screen.Login },
-                onNavigateToScanJobs = { currentScreen = Screen.ScanJobs },
-                onNavigateToSettings = { currentScreen = Screen.Settings }
-            )
+    val requestExit: () -> Unit = {
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressedAt <= 1500L) {
+            finishApp()
+        } else {
+            lastBackPressedAt = now
+            Toast.makeText(context, "再按一次返回退出", Toast.LENGTH_SHORT).show()
         }
+    }
 
-        Screen.Login -> {
-            LoginScreen(
-                viewModel = viewModel,
-                onLoginSuccess = { currentScreen = Screen.Main }
-            )
+    if (!uiState.authInitialized) {
+        BackHandler {
+            requestExit()
         }
+        StartupLoadingScreen()
+        return
+    }
 
-        Screen.ScanJobs -> {
-            ScanJobsScreen(
-                viewModel = viewModel,
-                onBack = { currentScreen = Screen.Main }
-            )
+    if (uiState.isLoggedIn) {
+        ModernPhotoScreen(
+            viewModel = viewModel,
+            onBack = requestExit
+        )
+    } else {
+        BackHandler {
+            requestExit()
         }
-
-        Screen.Settings -> {
-            SettingsScreen(
-                viewModel = viewModel,
-                onBack = { currentScreen = Screen.Main },
-                onLogout = {
-                    viewModel.logout()
-                    currentScreen = Screen.Login
-                }
-            )
-        }
+        LoginScreen(
+            viewModel = viewModel,
+            // 登录成功后状态会自动切换到主界面，无需手动导航。
+            onLoginSuccess = {}
+        )
     }
 }
 
-enum class Screen {
-    Main, Login, ScanJobs, Settings
-}
-
 private enum class BottomTab {
-    Gallery, Search, Album
+    Gallery,
+    Search,
+    Favorites,
+    Settings
 }
 
 /**
- * 图库主页面（参考 jt.png）
+ * 主页面（底部 tab 内部切换）
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ModernPhotoScreen(
     viewModel: PhotoViewModel = viewModel(),
-    onNavigateToLogin: () -> Unit,
-    onNavigateToScanJobs: () -> Unit,
-    onNavigateToSettings: () -> Unit
+    onBack: () -> Unit
 ) {
     val state = viewModel.uiState
-    LaunchedEffect(state.isLoggedIn) {
-        if (!state.isLoggedIn) {
-            onNavigateToLogin()
-        }
-    }
-    if (!state.isLoggedIn) {
-        return
-    }
+    if (!state.isLoggedIn) return
 
-    // 网格滚动状态：用于无限加载触发
     val gridState = rememberLazyGridState()
-    // 当前查看中的照片 id
     var viewerPhotoId by rememberSaveable { mutableStateOf<Long?>(null) }
-    // 底部导航选中项
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
     val wallEntries = remember(state.photos, state.groupMode) {
         buildWallEntries(state.photos, state.groupMode)
     }
 
-    InfinitePagingEffect(
-        gridState = gridState,
-        entrySize = wallEntries.size,
-        loading = state.loading,
-        loadingMore = state.loadingMore,
-        hasMore = state.hasMore,
-        onLoadMore = { viewModel.loadNextPage() }
-    )
+    // 切到非图库 tab 时关闭大图查看器，避免返回层级混乱。
+    LaunchedEffect(bottomTab) {
+        if (bottomTab != BottomTab.Gallery) {
+            viewerPhotoId = null
+        }
+    }
 
-    if (viewerPhotoId != null && state.photos.none { it.id == viewerPhotoId }) {
-        viewerPhotoId = null
+    BackHandler {
+        when {
+            viewerPhotoId != null -> viewerPhotoId = null
+            bottomTab != BottomTab.Gallery -> bottomTab = BottomTab.Gallery
+            else -> onBack()
+        }
     }
 
     Scaffold(
-        containerColor = GalleryBackground,
         topBar = {
             GalleryTopBar(
-                onBack = onNavigateToSettings,
-                onAdd = onNavigateToScanJobs,
-                onCloud = onNavigateToSettings
+                currentTab = bottomTab,
+                onOpenSettings = { bottomTab = BottomTab.Settings }
             )
         },
         bottomBar = {
             GalleryBottomNav(
                 selectedTab = bottomTab,
-                onSelect = { selected ->
-                    if (selected == BottomTab.Album) {
-                        onNavigateToScanJobs()
-                        return@GalleryBottomNav
-                    }
-                    bottomTab = selected
-                },
-                onMore = onNavigateToSettings
+                onSelect = { selected -> bottomTab = selected }
             )
         }
     ) { paddingValues ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-                .background(GalleryBackground)
-        ) {
-            when {
-                state.loading && state.photos.isEmpty() -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LoadingIndicator(visible = true)
-                    }
-                }
+        when (bottomTab) {
+            BottomTab.Gallery -> {
+                InfinitePagingEffect(
+                    gridState = gridState,
+                    entrySize = wallEntries.size,
+                    loading = state.loading,
+                    loadingMore = state.loadingMore,
+                    hasMore = state.hasMore,
+                    onLoadMore = { viewModel.loadNextPage() }
+                )
 
-                !state.loading && state.photos.isEmpty() -> {
-                    EmptyState(
-                        title = "暂无照片",
-                        subtitle = "点击下方按钮开始扫描",
-                        modifier = Modifier.fillMaxSize(),
-                        action = {
-                            ActionButton(
-                                text = "立即扫描",
-                                onClick = { viewModel.scanDefaultDir() }
-                            )
-                        }
-                    )
-                }
-
-                bottomTab != BottomTab.Gallery -> {
-                    FeaturePlaceholder(tab = bottomTab)
-                }
-
-                else -> {
-                    GalleryGrid(
-                        entries = wallEntries,
-                        gridState = gridState,
-                        loadingMore = state.loadingMore,
-                        hasMore = state.hasMore,
-                        adminToken = state.authToken,
-                        onPhotoClick = { photoId -> viewerPhotoId = photoId }
-                    )
-                }
-            }
-
-            if (bottomTab == BottomTab.Gallery) {
-                GroupModeSegment(
-                    currentMode = state.groupMode,
-                    onModeChange = { viewModel.changeGroupMode(it) },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 72.dp)
+                GalleryTabContent(
+                    state = state,
+                    entries = wallEntries,
+                    gridState = gridState,
+                    paddingValues = paddingValues,
+                    onPhotoClick = { photoId -> viewerPhotoId = photoId },
+                    onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
+                    onScanDefault = { viewModel.scanDefaultDir() }
                 )
             }
 
-            AnimatedVisibility(
-                visible = state.message.isNotEmpty(),
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp)
-            ) {
-                Surface(
-                    color = Color(0xCC202B38),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(
-                        text = state.message,
-                        color = SegmentText,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
-                }
+            BottomTab.Search -> {
+                FeaturePlaceholder(
+                    text = "搜索页开发中",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues)
+                )
+            }
+
+            BottomTab.Favorites -> {
+                FeaturePlaceholder(
+                    text = "收藏功能开发中",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues)
+                )
+            }
+
+            BottomTab.Settings -> {
+                SettingsContent(
+                    viewModel = viewModel,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(paddingValues),
+                    onLogout = {
+                        viewModel.logout()
+                    }
+                )
             }
         }
     }
 
-    if (viewerPhotoId != null) {
+    if (viewerPhotoId != null && bottomTab == BottomTab.Gallery) {
         val startIndex = state.photos.indexOfFirst { it.id == viewerPhotoId }.coerceAtLeast(0)
         ImmersivePhotoViewer(
             photos = state.photos,
@@ -297,169 +258,183 @@ fun ModernPhotoScreen(
     }
 }
 
+/**
+ * 启动阶段加载页：等待本地登录态恢复完成。
+ */
 @Composable
-private fun GalleryTopBar(
-    onBack: () -> Unit,
-    onAdd: () -> Unit,
-    onCloud: () -> Unit
-) {
-    Surface(
-        color = ToolbarBackground,
-        modifier = Modifier.fillMaxWidth()
+private fun StartupLoadingScreen() {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CircleIconButton(
-                icon = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回",
-                onClick = onBack
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            Text(
-                text = "图库",
-                style = MaterialTheme.typography.titleLarge,
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-                textAlign = TextAlign.Center
-            )
-            Spacer(modifier = Modifier.width(10.dp))
-            CircleIconButton(
-                icon = Icons.Default.Add,
-                contentDescription = "扫描任务",
-                onClick = onAdd
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            CircleIconButton(
-                icon = Icons.Default.Cloud,
-                contentDescription = "设置",
-                onClick = onCloud
-            )
-        }
+        CircularProgressIndicator()
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CircleIconButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    contentDescription: String,
-    onClick: () -> Unit
+private fun GalleryTopBar(
+    currentTab: BottomTab,
+    onOpenSettings: () -> Unit
 ) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(Color(0xFF1E2A37))
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = Color(0xFF9EE5B0)
-        )
+    val title = when (currentTab) {
+        BottomTab.Gallery -> "图库"
+        BottomTab.Search -> "搜索"
+        BottomTab.Favorites -> "收藏"
+        BottomTab.Settings -> "设置"
     }
+
+    TopAppBar(
+        title = {
+            Text(
+                text = title,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        actions = {
+            if (currentTab == BottomTab.Gallery) {
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Default.Settings, contentDescription = "设置")
+                }
+            }
+        },
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = MaterialTheme.colorScheme.surface,
+            scrolledContainerColor = MaterialTheme.colorScheme.surface
+        )
+    )
 }
 
 @Composable
 private fun GalleryBottomNav(
     selectedTab: BottomTab,
-    onSelect: (BottomTab) -> Unit,
-    onMore: () -> Unit
+    onSelect: (BottomTab) -> Unit
 ) {
-    Surface(
-        color = ToolbarBackground,
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
+    NavigationBar(
+        modifier = Modifier.navigationBarsPadding()
     ) {
-        Row(
+        NavigationBarItem(
+            selected = selectedTab == BottomTab.Gallery,
+            onClick = { onSelect(BottomTab.Gallery) },
+            icon = { Icon(Icons.Default.Folder, contentDescription = "图库") },
+            label = { Text("图库") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == BottomTab.Search,
+            onClick = { onSelect(BottomTab.Search) },
+            icon = { Icon(Icons.Default.Search, contentDescription = "搜索") },
+            label = { Text("搜索") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == BottomTab.Favorites,
+            onClick = { onSelect(BottomTab.Favorites) },
+            icon = { Icon(Icons.Default.Favorite, contentDescription = "收藏") },
+            label = { Text("收藏") }
+        )
+        NavigationBarItem(
+            selected = selectedTab == BottomTab.Settings,
+            onClick = { onSelect(BottomTab.Settings) },
+            icon = { Icon(Icons.Default.Settings, contentDescription = "设置") },
+            label = { Text("设置") }
+        )
+    }
+}
+
+@Composable
+private fun GalleryTabContent(
+    state: com.example.photoapp.ui.PhotoUiState,
+    entries: List<WallEntry>,
+    gridState: LazyGridState,
+    paddingValues: PaddingValues,
+    onPhotoClick: (Long) -> Unit,
+    onGroupModeChange: (GroupMode) -> Unit,
+    onScanDefault: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(paddingValues)
+            .background(GalleryBackground)
+    ) {
+        when {
+            state.loading && state.photos.isEmpty() -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LoadingIndicator(visible = true)
+                }
+            }
+
+            !state.loading && state.photos.isEmpty() -> {
+                EmptyState(
+                    title = "暂无照片",
+                    subtitle = "点击下方按钮开始扫描",
+                    modifier = Modifier.fillMaxSize(),
+                    action = {
+                        ActionButton(
+                            text = "立即扫描",
+                            onClick = onScanDefault
+                        )
+                    }
+                )
+            }
+
+            else -> {
+                GalleryGrid(
+                    entries = entries,
+                    gridState = gridState,
+                    loadingMore = state.loadingMore,
+                    hasMore = state.hasMore,
+                    adminToken = state.authToken,
+                    onPhotoClick = onPhotoClick
+                )
+            }
+        }
+
+        GroupModeSegment(
+            currentMode = state.groupMode,
+            onModeChange = onGroupModeChange,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 72.dp)
+        )
+
+        AnimatedVisibility(
+            visible = state.message.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 8.dp)
         ) {
-            BottomNavItem(
-                icon = Icons.Default.Folder,
-                label = "图库",
-                selected = selectedTab == BottomTab.Gallery,
-                onClick = { onSelect(BottomTab.Gallery) }
-            )
-            BottomNavItem(
-                icon = Icons.Default.Search,
-                label = "搜索",
-                selected = selectedTab == BottomTab.Search,
-                onClick = { onSelect(BottomTab.Search) }
-            )
-            BottomNavItem(
-                icon = Icons.Default.Cloud,
-                label = "相册",
-                selected = selectedTab == BottomTab.Album,
-                onClick = { onSelect(BottomTab.Album) }
-            )
-            BottomNavItem(
-                icon = Icons.Default.Settings,
-                label = "更多",
-                selected = false,
-                onClick = onMore
-            )
+            Surface(
+                color = Color(0xCC202B38),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    text = state.message,
+                    color = SegmentText,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
         }
     }
 }
 
 @Composable
-private fun BottomNavItem(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
+private fun FeaturePlaceholder(
+    text: String,
+    modifier: Modifier = Modifier
 ) {
-    val color = if (selected) Color.White else Color(0xFF8FA0B3)
     Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 2.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        androidx.compose.foundation.layout.Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = color,
-                modifier = Modifier.size(20.dp)
-            )
-            Text(
-                text = label,
-                color = color,
-                style = MaterialTheme.typography.labelSmall
-            )
-        }
-    }
-}
-
-@Composable
-private fun FeaturePlaceholder(tab: BottomTab) {
-    val text = when (tab) {
-        BottomTab.Gallery -> ""
-        BottomTab.Search -> "搜索页开发中"
-        BottomTab.Album -> "相册页开发中"
-    }
-    Box(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
-            color = Color(0xFF8FA0B3),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
             style = MaterialTheme.typography.bodyMedium
         )
     }
@@ -550,7 +525,7 @@ private fun GalleryPhotoCell(
                 token = adminToken
             ),
             contentDescription = photo.fileName,
-            // 使用裁切填满卡片，避免出现留白。
+            // 使用裁切填满卡片，避免留白。
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
@@ -605,9 +580,7 @@ private fun SegmentButton(
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = if (selected) SegmentSelected else Color.Transparent,
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
+        modifier = Modifier.clickable(onClick = onClick)
     ) {
         Text(
             text = text,
