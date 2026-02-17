@@ -4,6 +4,8 @@ import android.app.Activity
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -64,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.PhotoItem
 import com.example.photoapp.ui.GroupMode
@@ -350,45 +353,59 @@ private fun GalleryTabContent(
     onGroupModeChange: (GroupMode) -> Unit,
     onScanDefault: () -> Unit
 ) {
+    // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
+    val contentState = when {
+        state.loading && state.photos.isEmpty() -> GalleryContentState.Loading
+        !state.loading && state.photos.isEmpty() -> GalleryContentState.Empty
+        else -> GalleryContentState.Content
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .padding(paddingValues)
             .background(GalleryBackground)
     ) {
-        when {
-            state.loading && state.photos.isEmpty() -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    LoadingIndicator(visible = true)
-                }
-            }
-
-            !state.loading && state.photos.isEmpty() -> {
-                EmptyState(
-                    title = "暂无照片",
-                    subtitle = "点击下方按钮开始扫描",
-                    modifier = Modifier.fillMaxSize(),
-                    action = {
-                        ActionButton(
-                            text = "立即扫描",
-                            onClick = onScanDefault
-                        )
+        // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
+        Crossfade(
+            targetState = contentState,
+            animationSpec = tween(durationMillis = 320),
+            label = "gallery_content_transition"
+        ) { target ->
+            when (target) {
+                GalleryContentState.Loading -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LoadingIndicator(visible = true)
                     }
-                )
-            }
+                }
 
-            else -> {
-                GalleryGrid(
-                    entries = entries,
-                    gridState = gridState,
-                    loadingMore = state.loadingMore,
-                    hasMore = state.hasMore,
-                    adminToken = state.authToken,
-                    onPhotoClick = onPhotoClick
-                )
+                GalleryContentState.Empty -> {
+                    EmptyState(
+                        title = "暂无照片",
+                        subtitle = "点击下方按钮开始扫描",
+                        modifier = Modifier.fillMaxSize(),
+                        action = {
+                            ActionButton(
+                                text = "立即扫描",
+                                onClick = onScanDefault
+                            )
+                        }
+                    )
+                }
+
+                GalleryContentState.Content -> {
+                    GalleryGrid(
+                        entries = entries,
+                        gridState = gridState,
+                        loadingMore = state.loadingMore,
+                        hasMore = state.hasMore,
+                        adminToken = state.authToken,
+                        onPhotoClick = onPhotoClick
+                    )
+                }
             }
         }
 
@@ -510,6 +527,7 @@ private fun GalleryPhotoCell(
     adminToken: String?,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -519,17 +537,30 @@ private fun GalleryPhotoCell(
         color = Color(0xFF111A24)
     ) {
         AsyncImage(
-            model = ApiConfig.buildPreviewUrl(
-                path = photo.path,
-                size = "thumb",
-                token = adminToken
-            ),
+            model = ImageRequest.Builder(context)
+                .data(
+                    ApiConfig.buildPreviewUrl(
+                        path = photo.path,
+                        size = "thumb",
+                        token = adminToken
+                    )
+                )
+                // 缩略图淡入，避免图片瞬间“跳出来”。
+                .crossfade(220)
+                .build(),
             contentDescription = photo.fileName,
             // 使用裁切填满卡片，避免留白。
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
     }
+}
+
+// 图库内容状态
+private enum class GalleryContentState {
+    Loading,
+    Empty,
+    Content
 }
 
 @Composable
