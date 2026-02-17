@@ -1,11 +1,13 @@
 package com.example.photoapp.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.animate
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -26,14 +28,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FitScreen
-import androidx.compose.material.icons.filled.ZoomIn
-import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -46,11 +42,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -65,6 +59,7 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.PhotoItem
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -86,7 +81,6 @@ fun ImmersivePhotoViewer(
         initialPage = startIndex,
         pageCount = { photos.size }
     )
-    val scope = rememberCoroutineScope()
     var controlsVisible by remember { mutableStateOf(true) }
     
     // 监听页面变化重置控制栏显示
@@ -146,22 +140,6 @@ fun ImmersivePhotoViewer(
             ) {
                 ViewerBottomBar(
                     photo = photos.getOrNull(pagerState.currentPage),
-                    onPrevious = {
-                        if (pagerState.currentPage > 0) {
-                            scope.launch {
-                                pagerState.animateScrollToPage(pagerState.currentPage - 1)
-                            }
-                        }
-                    },
-                    onNext = {
-                        if (pagerState.currentPage < photos.size - 1) {
-                            scope.launch {
-                                pagerState.animateScrollToPage(pagerState.currentPage + 1)
-                            }
-                        }
-                    },
-                    hasPrevious = pagerState.currentPage > 0,
-                    hasNext = pagerState.currentPage < photos.size - 1,
                     modifier = Modifier.navigationBarsPadding()
                 )
             }
@@ -196,6 +174,7 @@ fun ImmersivePhotoViewer(
 /**
  * 可缩放图片组件
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ZoomableImage(
     photo: PhotoItem,
@@ -203,14 +182,20 @@ private fun ZoomableImage(
     modifier: Modifier = Modifier,
     adminToken: String? = null // 管理员 token，存在时走管理员图片接口
 ) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var zoom by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    // 双击动画任务，手势开始时会取消，避免状态冲突。
+    var doubleTapJob by remember { mutableStateOf<Job?>(null) }
 
     val transformableState = rememberTransformableState { zoomChange, panChange, _ ->
+        doubleTapJob?.cancel()
         val newZoom = (zoom * zoomChange).coerceIn(1f, 5f)
         zoom = newZoom
         if (zoom > 1f) {
             offset += panChange
+        } else {
+            offset = Offset.Zero
         }
     }
 
@@ -220,12 +205,28 @@ private fun ZoomableImage(
             .pointerInput(photo.id) {
                 detectTapGestures(
                     onTap = { onTap() },
-                    onDoubleTap = { tapOffset ->
-                        if (zoom > 1.05f) {
-                            zoom = 1f
-                            offset = Offset.Zero
-                        } else {
-                            zoom = 2.5f
+                    onDoubleTap = {
+                        // 双击在 1x 与 2.5x 之间平滑切换。
+                        val targetZoom = if (zoom > 1.05f) 1f else 2.5f
+                        val startZoom = zoom
+                        val startOffset = offset
+                        val targetOffset = if (targetZoom <= 1f) Offset.Zero else offset
+                        doubleTapJob?.cancel()
+                        doubleTapJob = scope.launch {
+                            animate(
+                                initialValue = 0f,
+                                targetValue = 1f,
+                                animationSpec = tween(
+                                    durationMillis = 220,
+                                    easing = FastOutSlowInEasing
+                                )
+                            ) { fraction, _ ->
+                                zoom = lerpFloat(startZoom, targetZoom, fraction)
+                                offset = Offset(
+                                    x = lerpFloat(startOffset.x, targetOffset.x, fraction),
+                                    y = lerpFloat(startOffset.y, targetOffset.y, fraction)
+                                )
+                            }
                         }
                     }
                 )
@@ -248,7 +249,11 @@ private fun ZoomableImage(
                     translationX = offset.x
                     translationY = offset.y
                 }
-                .transformable(state = transformableState)
+                // 仅在放大状态允许拖拽图片，1x 时交给外层 pager 处理左右滑动切换。
+                .transformable(
+                    state = transformableState,
+                    canPan = { zoom > 1f }
+                )
         )
 
         // 缩放比例指示器
@@ -340,10 +345,6 @@ private fun ViewerTopBar(
 @Composable
 private fun ViewerBottomBar(
     photo: PhotoItem?,
-    onPrevious: () -> Unit,
-    onNext: () -> Unit,
-    hasPrevious: Boolean,
-    hasNext: Boolean,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -361,66 +362,8 @@ private fun ViewerBottomBar(
                     text = formatPhotoInfo(it),
                     color = Color.White.copy(alpha = 0.8f),
                     fontSize = 14.sp,
-                    modifier = Modifier.padding(bottom = 12.dp)
+                    modifier = Modifier.padding(bottom = 4.dp)
                 )
-            }
-
-            // 导航按钮
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onPrevious,
-                    enabled = hasPrevious,
-                    colors = IconButtonDefaults.iconButtonColors(
-                        contentColor = Color.White,
-                        disabledContentColor = Color.White.copy(alpha = 0.3f)
-                    ),
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (hasPrevious) Color.White.copy(alpha = 0.2f)
-                            else Color.Transparent
-                        )
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "上一张",
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
-
-                // 快捷操作提示
-                Text(
-                    text = "双击缩放 · 滑动切换",
-                    color = Color.White.copy(alpha = 0.5f),
-                    fontSize = 12.sp
-                )
-
-                IconButton(
-                    onClick = onNext,
-                    enabled = hasNext,
-                    colors = IconButtonDefaults.iconButtonColors(
-                        contentColor = Color.White,
-                        disabledContentColor = Color.White.copy(alpha = 0.3f)
-                    ),
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (hasNext) Color.White.copy(alpha = 0.2f)
-                            else Color.Transparent
-                        )
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                        contentDescription = "下一张",
-                        modifier = Modifier.size(28.dp)
-                    )
-                }
             }
         }
     }
@@ -448,4 +391,11 @@ private fun formatFileSize(bytes: Long): String {
         bytes >= 1_024 -> String.format("%.2f KB", bytes / 1_024.0)
         else -> "$bytes B"
     }
+}
+
+/**
+ * 浮点插值，供双击缩放动画使用。
+ */
+private fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
+    return start + (end - start) * fraction
 }
