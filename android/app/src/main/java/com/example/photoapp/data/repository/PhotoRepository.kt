@@ -5,9 +5,12 @@ import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.ResponseBody
 import org.json.JSONObject
 import retrofit2.Response
+import java.io.File
 
 /**
  * API 异常
@@ -83,6 +86,37 @@ class PhotoRepository {
      */
     suspend fun heicTools(token: String): Result<HeicToolStatusResponse> = withContext(Dispatchers.IO) {
         safeApiCall { api.heicTools(ApiConfig.buildAuthHeader(token)) }
+    }
+
+    /**
+     * 读取备份状态
+     */
+    suspend fun backupStatus(token: String): Result<BackupStatusResponse> = withContext(Dispatchers.IO) {
+        safeApiCall { api.backupStatus(ApiConfig.buildAuthHeader(token)) }
+    }
+
+    /**
+     * 上传备份文件
+     */
+    suspend fun backupUpload(
+        token: String,
+        file: File,
+        relativePath: String?,
+        modifiedTs: Long?,
+        albumName: String?
+    ): Result<BackupUploadResponse> = withContext(Dispatchers.IO) {
+        val requestBody = file.asRequestBody("application/octet-stream".toMediaTypeOrNull())
+        safeApiCall {
+            api.backupUpload(
+                auth = ApiConfig.buildAuthHeader(token),
+                fileNameHeader = file.name,
+                relativePath = relativePath,
+                modifiedTs = modifiedTs,
+                albumName = albumName,
+                fileName = file.name,
+                body = requestBody
+            )
+        }
     }
 
     /**

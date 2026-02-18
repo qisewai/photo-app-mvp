@@ -79,6 +79,8 @@ dependencies {
 
     // DataStore
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+    // WorkManager（后台备份）
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
 
     // OkHttp 日志
     implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")

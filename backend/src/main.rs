@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, Context};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -37,6 +38,7 @@ const MAX_SCAN_INTERVAL_SECS: i64 = 24 * 60 * 60;
 struct AppState {
     db_path: PathBuf,                                    // SQLite 数据库文件路径
     preview_cache_dir: PathBuf,                          // 预览图缓存目录
+    backup_root_dir: PathBuf,                            // 备份上传根目录（按用户隔离）
     preview_workers: Arc<Semaphore>,                     // 预览任务并发闸门
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>, // token 到会话信息映射
     token_seq: Arc<AtomicU64>,                           // token 序号，保证唯一
@@ -143,6 +145,14 @@ struct AdminPreviewPhotoQuery {
     size: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BackupUploadQuery {
+    relative_path: Option<String>,
+    modified_ts: Option<i64>,
+    album_name: Option<String>,
+    file_name: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 enum PreviewSize {
     Thumb,  // 列表缩略图
@@ -196,6 +206,26 @@ struct AdminMeResponse {
 struct HeicToolStatusResponse {
     available: bool,
     tools: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct BackupStatusResponse {
+    backup_root: String,           // 当前用户备份目录
+    total_uploads: i64,            // 成功上传文件数
+    total_upload_bytes: i64,       // 成功上传字节总量
+    indexed_photos: i64,           // 当前用户可见照片总数
+    latest_upload_at: Option<i64>, // 最近一次成功上传时间
+    last_error: Option<String>,    // 最近一次失败信息
+}
+
+#[derive(Serialize)]
+struct BackupUploadResponse {
+    path: String,         // 服务器落盘后的绝对路径
+    file_name: String,    // 文件名
+    file_size: i64,       // 文件大小
+    modified_ts: i64,     // 修改时间（秒）
+    content_hash: String, // 内容哈希（blake3）
+    deduped: bool,        // 是否与现有内容去重
 }
 
 #[derive(Serialize)]
@@ -349,6 +379,8 @@ async fn main() -> anyhow::Result<()> {
     let db_path = std::env::var("PHOTO_DB_PATH").unwrap_or_else(|_| "./photo.db".to_string());
     let preview_cache_dir =
         std::env::var("PHOTO_PREVIEW_CACHE_DIR").unwrap_or_else(|_| "./preview_cache".to_string());
+    let backup_root_dir =
+        std::env::var("PHOTO_BACKUP_ROOT").unwrap_or_else(|_| "./backup_uploads".to_string());
     let preview_concurrency = std::env::var("PHOTO_PREVIEW_CONCURRENCY")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -382,6 +414,7 @@ async fn main() -> anyhow::Result<()> {
 
     let db_path_buf = PathBuf::from(db_path);
     let preview_cache_dir_buf = resolve_absolute_path(&PathBuf::from(preview_cache_dir))?;
+    let backup_root_dir_buf = resolve_absolute_path(&PathBuf::from(backup_root_dir))?;
     init_db(&db_path_buf)?;
 
     let bootstrap = ensure_bootstrap_users(
@@ -395,10 +428,12 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     std::fs::create_dir_all(&preview_cache_dir_buf)?;
+    std::fs::create_dir_all(&backup_root_dir_buf)?;
 
     let state = AppState {
         db_path: db_path_buf,
         preview_cache_dir: preview_cache_dir_buf,
+        backup_root_dir: backup_root_dir_buf,
         preview_workers: Arc::new(Semaphore::new(preview_concurrency)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         token_seq: Arc::new(AtomicU64::new(1)),
@@ -425,6 +460,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/admin/login", post(admin_login))
         .route("/api/v1/admin/me", get(admin_me))
         .route("/api/v1/admin/heic-tools", get(admin_heic_tools))
+        .route("/api/v1/admin/backup/status", get(admin_backup_status))
+        .route(
+            "/api/v1/admin/backup/upload",
+            post(admin_backup_upload).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
         .route("/api/v1/admin/system-info", get(admin_system_info))
         .route("/api/v1/admin/scan", post(admin_scan_photos))
         .route("/api/v1/admin/scan-jobs", get(admin_list_scan_jobs))
@@ -720,6 +760,175 @@ async fn admin_heic_tools(
     Ok(Json(HeicToolStatusResponse {
         available: !tools.is_empty(),
         tools,
+    }))
+}
+
+async fn admin_backup_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<BackupStatusResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+    let backup_root = state
+        .backup_root_dir
+        .join(format!("user-{}", session.user_id))
+        .to_string_lossy()
+        .to_string();
+    let user_id = session.user_id;
+
+    let status = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+
+        let (total_uploads, total_upload_bytes, latest_upload_at): (i64, i64, Option<i64>) = conn
+            .query_row(
+            "SELECT
+                     COUNT(1),
+                     COALESCE(SUM(file_size), 0),
+                     MAX(created_at)
+                 FROM backup_uploads
+                 WHERE user_id = ?1 AND status = 'success'",
+            params![user_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let indexed_photos: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM photos WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+
+        let last_error: Option<String> = conn
+            .query_row(
+                "SELECT error_message
+                 FROM backup_uploads
+                 WHERE user_id = ?1 AND status = 'failed'
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        Ok::<BackupStatusResponse, anyhow::Error>(BackupStatusResponse {
+            backup_root,
+            total_uploads,
+            total_upload_bytes,
+            indexed_photos,
+            latest_upload_at,
+            last_error,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取备份状态任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取备份状态失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(status))
+}
+
+async fn admin_backup_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<BackupUploadQuery>,
+    body: Bytes,
+) -> Result<Json<BackupUploadResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    if body.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "请求体为空，缺少文件内容".to_string(),
+        ));
+    }
+    let modified_ts_override = normalize_modified_ts_override(query.modified_ts)?;
+
+    let header_file_name = headers
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_string());
+    let requested_name = query
+        .file_name
+        .as_deref()
+        .or(header_file_name.as_deref())
+        .unwrap_or("upload.bin");
+    let relative_path = build_upload_relative_path(
+        query.relative_path.as_deref(),
+        query.album_name.as_deref(),
+        requested_name,
+    )
+    .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+
+    let user_root = state
+        .backup_root_dir
+        .join(format!("user-{}", session.user_id));
+    let final_path = user_root.join(&relative_path);
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("创建上传目录失败: {error}"),
+            )
+        })?;
+    }
+    if final_path.exists() {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    tokio::fs::write(&final_path, &body)
+        .await
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("写入上传文件失败: {error}"),
+            )
+        })?;
+
+    let db_path = state.db_path.clone();
+    let relative_path_text = relative_path.to_string_lossy().to_string();
+    let album_name_for_ingest = query
+        .album_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string());
+    let ingest = tokio::task::spawn_blocking(move || {
+        ingest_uploaded_photo(
+            &db_path,
+            session.user_id,
+            &final_path,
+            &relative_path_text,
+            album_name_for_ingest.as_deref(),
+            modified_ts_override,
+        )
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("上传入库任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("上传入库失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(BackupUploadResponse {
+        path: ingest.path,
+        file_name: ingest.file_name,
+        file_size: ingest.file_size,
+        modified_ts: ingest.modified_ts,
+        content_hash: ingest.content_hash,
+        deduped: ingest.deduped,
     }))
 }
 
@@ -2205,6 +2414,283 @@ fn collect_system_info() -> anyhow::Result<SystemInfoResponse> {
     })
 }
 
+struct IngestedUpload {
+    path: String,         // 绝对路径
+    file_name: String,    // 文件名
+    file_size: i64,       // 文件字节数
+    modified_ts: i64,     // 文件修改时间（秒）
+    content_hash: String, // 内容哈希
+    deduped: bool,        // 是否和已有内容去重
+}
+
+fn normalize_modified_ts_override(raw: Option<i64>) -> Result<Option<i64>, (StatusCode, String)> {
+    let Some(parsed) = raw else {
+        return Ok(None);
+    };
+    if parsed < 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "modified_ts 不能小于 0".to_string(),
+        ));
+    }
+
+    // 兼容毫秒时间戳，统一转换成秒。
+    let normalized = if parsed > 10_000_000_000 {
+        parsed / 1000
+    } else {
+        parsed
+    };
+    Ok(Some(normalized))
+}
+
+fn sanitize_file_name(file_name: &str) -> String {
+    let cleaned = file_name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ if ch.is_control() => '_',
+            _ => ch,
+        })
+        .collect::<String>();
+    cleaned.trim().to_string()
+}
+
+fn sanitize_relative_path(input: &str) -> anyhow::Result<PathBuf> {
+    let normalized = input.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            std::path::Component::Normal(segment) => out.push(segment),
+            std::path::Component::CurDir => {}
+            _ => return Err(anyhow!("路径不能包含绝对路径或父级跳转")),
+        }
+    }
+
+    if out.as_os_str().is_empty() {
+        return Err(anyhow!("相对路径不能为空"));
+    }
+    Ok(out)
+}
+
+fn build_upload_relative_path(
+    relative_path: Option<&str>,
+    album_name: Option<&str>,
+    original_name: &str,
+) -> Result<PathBuf, String> {
+    if let Some(raw_relative_path) = relative_path {
+        let trimmed = raw_relative_path.trim();
+        if !trimmed.is_empty() {
+            return sanitize_relative_path(trimmed).map_err(|e| format!("relative_path 非法: {e}"));
+        }
+    }
+
+    let safe_file_name = {
+        let cleaned = sanitize_file_name(original_name);
+        if cleaned.is_empty() {
+            format!("upload-{}.bin", now_ts())
+        } else {
+            cleaned
+        }
+    };
+
+    if let Some(raw_album_name) = album_name {
+        let trimmed = raw_album_name.trim();
+        if !trimmed.is_empty() {
+            let mut base =
+                sanitize_relative_path(trimmed).map_err(|e| format!("album_name 非法: {e}"))?;
+            base.push(safe_file_name);
+            return Ok(base);
+        }
+    }
+
+    Ok(PathBuf::from(safe_file_name))
+}
+
+fn refresh_user_photo_by_hash(
+    tx: &rusqlite::Transaction<'_>,
+    user_id: i64,
+    content_hash: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let latest_source = {
+        let mut stmt = tx.prepare(
+            "SELECT path, file_name, file_size, modified_ts, latitude, longitude
+             FROM photo_sources
+             WHERE user_id = ?1 AND content_hash = ?2
+             ORDER BY modified_ts DESC, id DESC
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![user_id, content_hash], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+                row.get::<_, Option<f64>>(5)?,
+            ))
+        })
+        .optional()?
+    };
+
+    if let Some((path, file_name, file_size, modified_ts, latitude, longitude)) = latest_source {
+        tx.execute(
+            "INSERT INTO photos(
+                user_id, content_hash, path, file_name,
+                file_size, modified_ts, latitude, longitude,
+                created_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ON CONFLICT(user_id, content_hash)
+             DO UPDATE SET
+                path = excluded.path,
+                file_name = excluded.file_name,
+                file_size = excluded.file_size,
+                modified_ts = excluded.modified_ts,
+                latitude = excluded.latitude,
+                longitude = excluded.longitude,
+                updated_at = excluded.updated_at",
+            params![
+                user_id,
+                content_hash,
+                path,
+                file_name,
+                file_size,
+                modified_ts,
+                latitude,
+                longitude,
+                now
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM photos
+             WHERE user_id = ?1 AND content_hash = ?2",
+            params![user_id, content_hash],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn ingest_uploaded_photo(
+    db_path: &Path,
+    user_id: i64,
+    file_path: &Path,
+    relative_path: &str,
+    album_name: Option<&str>,
+    modified_ts_override: Option<i64>,
+) -> anyhow::Result<IngestedUpload> {
+    let conn = open_db(db_path)?;
+    let tx = conn.unchecked_transaction()?;
+    let now = now_ts();
+
+    let canonical_file = file_path.canonicalize()?;
+    let path_text = canonical_file.to_string_lossy().to_string();
+    let metadata = std::fs::metadata(&canonical_file)?;
+
+    let file_name = canonical_file
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let file_size = metadata.len() as i64;
+    let modified_ts_fs = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let modified_ts = modified_ts_override.unwrap_or(modified_ts_fs);
+
+    let gps = extract_photo_gps(&canonical_file);
+    let latitude = gps.map(|value| value.0);
+    let longitude = gps.map(|value| value.1);
+    let content_hash = compute_content_hash(&canonical_file)?;
+
+    let old_hash: Option<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT content_hash
+             FROM photo_sources
+             WHERE user_id = ?1 AND path = ?2",
+        )?;
+        stmt.query_row(params![user_id, &path_text], |row| row.get(0))
+            .optional()?
+    };
+
+    tx.execute(
+        "INSERT INTO photo_sources(
+            user_id, root_id, path, content_hash,
+            file_name, file_size, modified_ts, latitude, longitude,
+            last_seen_ts, created_at, updated_at
+         ) VALUES(?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)
+         ON CONFLICT(user_id, path)
+         DO UPDATE SET
+            content_hash = excluded.content_hash,
+            file_name = excluded.file_name,
+            file_size = excluded.file_size,
+            modified_ts = excluded.modified_ts,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            last_seen_ts = excluded.last_seen_ts,
+            updated_at = excluded.updated_at",
+        params![
+            user_id,
+            &path_text,
+            &content_hash,
+            &file_name,
+            file_size,
+            modified_ts,
+            latitude,
+            longitude,
+            now,
+        ],
+    )?;
+
+    refresh_user_photo_by_hash(&tx, user_id, &content_hash, now)?;
+    if let Some(old_hash) = old_hash {
+        if old_hash != content_hash {
+            refresh_user_photo_by_hash(&tx, user_id, &old_hash, now)?;
+        }
+    }
+
+    let same_hash_count: i64 = tx.query_row(
+        "SELECT COUNT(1)
+         FROM photo_sources
+         WHERE user_id = ?1 AND content_hash = ?2",
+        params![user_id, &content_hash],
+        |row| row.get(0),
+    )?;
+
+    tx.execute(
+        "INSERT INTO backup_uploads(
+            user_id, path, relative_path, album_name,
+            file_size, modified_ts, content_hash,
+            status, error_message, created_at, updated_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'success', NULL, ?8, ?8)",
+        params![
+            user_id,
+            &path_text,
+            relative_path,
+            album_name,
+            file_size,
+            modified_ts,
+            &content_hash,
+            now
+        ],
+    )?;
+
+    tx.commit()?;
+
+    Ok(IngestedUpload {
+        path: canonical_file.to_string_lossy().to_string(),
+        file_name,
+        file_size,
+        modified_ts,
+        content_hash,
+        deduped: same_hash_count > 1,
+    })
+}
+
 fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(db_path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -2290,6 +2776,22 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
             FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS backup_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            relative_path TEXT NOT NULL,
+            album_name TEXT,
+            file_size INTEGER NOT NULL,
+            modified_ts INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            error_message TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
         CREATE INDEX IF NOT EXISTS idx_users_next_scan_at
             ON users(auto_scan_enabled, next_scan_at);
 
@@ -2307,6 +2809,12 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
 
         CREATE INDEX IF NOT EXISTS idx_photos_user_geo
             ON photos(user_id, latitude, longitude);
+
+        CREATE INDEX IF NOT EXISTS idx_backup_uploads_user_created
+            ON backup_uploads(user_id, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_backup_uploads_user_status
+            ON backup_uploads(user_id, status);
         ",
     )?;
 

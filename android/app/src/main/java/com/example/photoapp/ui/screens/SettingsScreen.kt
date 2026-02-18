@@ -1,5 +1,11 @@
 package com.example.photoapp.ui.screens
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -37,6 +43,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -60,9 +68,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.example.photoapp.data.model.BackupBucketItem
+import com.example.photoapp.data.model.BackupStatusResponse
 import com.example.photoapp.data.model.RootItem
 import com.example.photoapp.data.model.ScanSettingResponse
 import com.example.photoapp.ui.PhotoViewModel
@@ -96,6 +108,8 @@ fun SettingsScreen(
                     IconButton(onClick = { 
                         viewModel.loadRoots()
                         viewModel.loadScanSettings()
+                        viewModel.refreshBackupBuckets()
+                        viewModel.refreshBackupStatus()
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
@@ -128,11 +142,19 @@ fun SettingsContent(
     val currentUser = viewModel.uiState.currentUser
     val roots = viewModel.uiState.roots
     val scanSettings = viewModel.uiState.scanSettings
+    val backupStatus = viewModel.uiState.backupStatus
+    val backupBuckets = viewModel.uiState.backupBuckets
+    val selectedBackupBucketIds = viewModel.uiState.selectedBackupBucketIds
+    val autoBackupEnabled = viewModel.uiState.autoBackupEnabled
+    val backupRunning = viewModel.uiState.backupRunning
+    val backupLastRunAt = viewModel.uiState.backupLastRunAt
+    val backupLastMessage = viewModel.uiState.backupLastMessage
 
     // 进入设置页时拉取最新配置。
     LaunchedEffect(Unit) {
         viewModel.loadRoots()
         viewModel.loadScanSettings()
+        viewModel.refreshBackupStatus()
     }
 
     LazyColumn(
@@ -164,6 +186,26 @@ fun SettingsContent(
                 onUpdateSettings = { enabled, interval ->
                     viewModel.updateScanSettings(enabled, interval)
                 }
+            )
+        }
+
+        item {
+            BackupSection(
+                backupStatus = backupStatus,
+                buckets = backupBuckets,
+                selectedBucketIds = selectedBackupBucketIds,
+                autoBackupEnabled = autoBackupEnabled,
+                backupRunning = backupRunning,
+                backupLastRunAt = backupLastRunAt,
+                backupLastMessage = backupLastMessage,
+                onRefresh = {
+                    viewModel.refreshBackupBuckets()
+                    viewModel.refreshBackupStatus()
+                },
+                onToggleAutoBackup = { enabled -> viewModel.setAutoBackupEnabled(enabled) },
+                onTriggerBackupNow = { viewModel.triggerBackupNow() },
+                onToggleBucket = { bucketId, checked -> viewModel.toggleBackupBucket(bucketId, checked) },
+                viewModel = viewModel
             )
         }
 
@@ -605,6 +647,230 @@ private fun ScanSettingsSection(
 }
 
 /**
+ * 手机照片备份配置
+ */
+@Composable
+private fun BackupSection(
+    backupStatus: BackupStatusResponse?,
+    buckets: List<BackupBucketItem>,
+    selectedBucketIds: Set<String>,
+    autoBackupEnabled: Boolean,
+    backupRunning: Boolean,
+    backupLastRunAt: Long?,
+    backupLastMessage: String,
+    onRefresh: () -> Unit,
+    onToggleAutoBackup: (Boolean) -> Unit,
+    onTriggerBackupNow: () -> Unit,
+    onToggleBucket: (String, Boolean) -> Unit,
+    viewModel: PhotoViewModel,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var hasPermission by remember { mutableStateOf(hasPhotoReadPermission(context)) }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        hasPermission = hasPhotoReadPermission(context)
+        if (hasPermission) {
+            viewModel.refreshBackupBuckets()
+            viewModel.refreshBackupStatus()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        hasPermission = hasPhotoReadPermission(context)
+        if (hasPermission) {
+            viewModel.refreshBackupBuckets()
+        }
+    }
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Settings,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "手机照片备份",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (autoBackupEnabled) "自动备份已开启" else "自动备份已关闭",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (backupRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    IconButton(onClick = onRefresh) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新备份状态")
+                    }
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = if (expanded) "收起" else "展开"
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(),
+                exit = shrinkVertically()
+            ) {
+                Column {
+                    Divider()
+
+                    if (!hasPermission) {
+                        Text(
+                            text = "需要读取照片权限才能备份手机相册",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                        )
+                        Button(
+                            onClick = {
+                                permissionLauncher.launch(photoPermissionArray())
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text("授予照片权限")
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("启用自动备份")
+                            Switch(
+                                checked = autoBackupEnabled,
+                                onCheckedChange = onToggleAutoBackup
+                            )
+                        }
+
+                        Button(
+                            onClick = onTriggerBackupNow,
+                            enabled = selectedBucketIds.isNotEmpty(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(if (backupRunning) "备份执行中..." else "立即备份")
+                        }
+
+                        if (backupStatus != null) {
+                            Text(
+                                text = "服务器已接收 ${backupStatus.totalUploads} 个文件，索引 ${backupStatus.indexedPhotos} 张",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        if (backupLastRunAt != null) {
+                            Text(
+                                text = "最近备份：${formatTimestamp(backupLastRunAt)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (backupLastMessage.isNotBlank()) {
+                            Text(
+                                text = backupLastMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        Divider(modifier = Modifier.padding(top = 8.dp))
+                        Text(
+                            text = "选择备份目录（相册）",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                        )
+
+                        if (buckets.isEmpty()) {
+                            Text(
+                                text = "未扫描到可备份相册",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.outline,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        } else {
+                            buckets.forEach { bucket ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            val checked = !selectedBucketIds.contains(bucket.bucketId)
+                                            onToggleBucket(bucket.bucketId, checked)
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = bucket.bucketName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            text = "${bucket.photoCount} 张，最近 ${formatTimestamp(bucket.latestModifiedTs)}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.outline
+                                        )
+                                    }
+                                    Checkbox(
+                                        checked = selectedBucketIds.contains(bucket.bucketId),
+                                        onCheckedChange = { checked ->
+                                            onToggleBucket(bucket.bucketId, checked)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * 退出登录按钮
  */
 @Composable
@@ -623,6 +889,28 @@ private fun LogoutButton(
         Icon(Icons.Default.Logout, contentDescription = null)
         Spacer(modifier = Modifier.width(8.dp))
         Text("退出登录")
+    }
+}
+
+private fun photoPermissionArray(): Array<String> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+    } else {
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+}
+
+private fun hasPhotoReadPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_MEDIA_IMAGES
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
     }
 }
 

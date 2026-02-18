@@ -149,6 +149,75 @@ data class ScanSettingUpdateRequest(
 )
 
 /**
+ * 备份状态响应
+ */
+data class BackupStatusResponse(
+    @SerializedName("backup_root") val backupRoot: String,
+    @SerializedName("total_uploads") val totalUploads: Long,
+    @SerializedName("total_upload_bytes") val totalUploadBytes: Long,
+    @SerializedName("indexed_photos") val indexedPhotos: Long,
+    @SerializedName("latest_upload_at") val latestUploadAt: Long?,
+    @SerializedName("last_error") val lastError: String?
+)
+
+/**
+ * 单文件备份上传响应
+ */
+data class BackupUploadResponse(
+    val path: String,
+    @SerializedName("file_name") val fileName: String,
+    @SerializedName("file_size") val fileSize: Long,
+    @SerializedName("modified_ts") val modifiedTs: Long,
+    @SerializedName("content_hash") val contentHash: String,
+    val deduped: Boolean
+)
+
+/**
+ * 本地相册目录（bucket）信息
+ */
+data class BackupBucketItem(
+    val bucketId: String,
+    val bucketName: String,
+    val photoCount: Int,
+    val latestModifiedTs: Long
+)
+
+/**
+ * 照片同步状态（三态）
+ */
+enum class SyncStatus {
+    LOCAL_ONLY, // 仅存在手机端
+    CLOUD_ONLY, // 仅存在云端
+    BOTH // 手机端和云端都存在
+}
+
+/**
+ * 本地照片条目（来自 MediaStore）
+ */
+data class LocalPhotoItem(
+    val localId: Long, // 本地媒体库 ID
+    val fileName: String, // 文件名
+    val fileSize: Long, // 文件大小（字节）
+    val modifiedTs: Long, // 修改时间（秒）
+    val contentUri: String // content:// 本地访问地址
+)
+
+/**
+ * 统一照片条目（合并本地与云端）
+ */
+data class UnifiedPhotoItem(
+    val uid: String, // 列表唯一 ID（用于 Compose key）
+    val matchKey: String, // 跨端匹配键（文件名+大小+时间）
+    val fileName: String, // 展示文件名
+    val fileSize: Long, // 展示文件大小
+    val modifiedTs: Long, // 展示时间（秒）
+    val localUri: String?, // 本地 URI（存在则优先本地显示）
+    val cloudPath: String?, // 云端 path（用于预览/原图接口）
+    val cloudPhotoId: Long?, // 云端照片 ID（调试/追踪）
+    val syncStatus: SyncStatus // 同步状态三态
+)
+
+/**
  * 用户条目
  */
 data class UserItem(

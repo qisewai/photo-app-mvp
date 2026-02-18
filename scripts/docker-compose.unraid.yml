@@ -22,7 +22,7 @@ services:
       # 应用数据（数据库、缓存）持久化目录。
       - ${PHOTO_DATA_DIR:-/mnt/user/appdata/photo-app}:/data
       # 照片目录（建议只读挂载）。
-      - ${PHOTO_HOST_DIR:-/mnt/user/photos}:/photos:ro
+      - ${PHOTO_HOST_DIR:-/mnt/user/photo}:/photos:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
       interval: 30s

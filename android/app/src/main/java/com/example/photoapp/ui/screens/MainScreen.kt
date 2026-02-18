@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +31,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
@@ -67,8 +70,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.google.accompanist.swiperefresh.SwipeRefresh
+import com.google.accompanist.swiperefresh.SwipeRefreshIndicator
+import com.google.accompanist.swiperefresh.rememberSwipeRefreshState
 import com.example.photoapp.data.api.ApiConfig
-import com.example.photoapp.data.model.PhotoItem
+import com.example.photoapp.data.model.SyncStatus
+import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
 import com.example.photoapp.ui.PhotoViewModel
 import com.example.photoapp.ui.components.ActionButton
@@ -88,6 +95,7 @@ private val GalleryBackground = Color(0xFF0B1118)
 private val SegmentedBackground = Color(0xCC151F2C)
 private val SegmentSelected = Color(0xFF2D3A4C)
 private val SegmentText = Color(0xFFD7DEE9)
+private val PullRefreshTriggerDistance = 36.dp
 
 /**
  * 主界面导航
@@ -160,11 +168,11 @@ fun ModernPhotoScreen(
     if (!state.isLoggedIn) return
 
     val gridState = rememberLazyGridState()
-    var viewerPhotoId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var viewerPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
-    val wallEntries = remember(state.photos, state.groupMode) {
-        buildWallEntries(state.photos, state.groupMode)
+    val wallEntries = remember(state.galleryPhotos, state.groupMode) {
+        buildWallEntries(state.galleryPhotos, state.groupMode)
     }
 
     // 切到非图库 tab 时关闭大图查看器，避免返回层级混乱。
@@ -212,9 +220,10 @@ fun ModernPhotoScreen(
                     entries = wallEntries,
                     gridState = gridState,
                     paddingValues = paddingValues,
-                    onPhotoClick = { photoId -> viewerPhotoId = photoId },
+                    onPhotoClick = { photoUid -> viewerPhotoId = photoUid },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
-                    onScanDefault = { viewModel.scanDefaultDir() }
+                    onScanDefault = { viewModel.scanDefaultDir() },
+                    onPullRefresh = { viewModel.refresh(isPullRefresh = true) }
                 )
             }
 
@@ -251,9 +260,9 @@ fun ModernPhotoScreen(
     }
 
     if (viewerPhotoId != null && bottomTab == BottomTab.Gallery) {
-        val startIndex = state.photos.indexOfFirst { it.id == viewerPhotoId }.coerceAtLeast(0)
+        val startIndex = state.galleryPhotos.indexOfFirst { it.uid == viewerPhotoId }.coerceAtLeast(0)
         ImmersivePhotoViewer(
-            photos = state.photos,
+            photos = state.galleryPhotos,
             startIndex = startIndex,
             onDismiss = { viewerPhotoId = null },
             adminToken = state.authToken
@@ -349,92 +358,114 @@ private fun GalleryTabContent(
     entries: List<WallEntry>,
     gridState: LazyGridState,
     paddingValues: PaddingValues,
-    onPhotoClick: (Long) -> Unit,
+    onPhotoClick: (String) -> Unit,
     onGroupModeChange: (GroupMode) -> Unit,
-    onScanDefault: () -> Unit
+    onScanDefault: () -> Unit,
+    onPullRefresh: () -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
-        state.loading && state.photos.isEmpty() -> GalleryContentState.Loading
-        !state.loading && state.photos.isEmpty() -> GalleryContentState.Empty
+        state.loading && state.galleryPhotos.isEmpty() -> GalleryContentState.Loading
+        !state.loading && state.galleryPhotos.isEmpty() -> GalleryContentState.Empty
         else -> GalleryContentState.Content
     }
 
-    Box(
+    val swipeState = rememberSwipeRefreshState(isRefreshing = state.pullRefreshing)
+
+    SwipeRefresh(
         modifier = Modifier
             .fillMaxSize()
-            .padding(paddingValues)
-            .background(GalleryBackground)
+            .padding(paddingValues),
+        state = swipeState,
+        onRefresh = onPullRefresh,
+        refreshTriggerDistance = PullRefreshTriggerDistance,
+        indicator = { indicatorState, _ ->
+            SwipeRefreshIndicator(
+                state = indicatorState,
+                refreshTriggerDistance = PullRefreshTriggerDistance,
+                // 轻微下拉即显示，减少“拉很远才看到”。
+                scale = false,
+                backgroundColor = Color(0xFF1E2A3A),
+                contentColor = Color(0xFF9EE5B0)
+            )
+        }
     ) {
-        // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
-        Crossfade(
-            targetState = contentState,
-            animationSpec = tween(durationMillis = 320),
-            label = "gallery_content_transition"
-        ) { target ->
-            when (target) {
-                GalleryContentState.Loading -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        LoadingIndicator(visible = true)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(GalleryBackground)
+        ) {
+            // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
+            Crossfade(
+                targetState = contentState,
+                animationSpec = tween(durationMillis = 320),
+                label = "gallery_content_transition"
+            ) { target ->
+                when (target) {
+                    GalleryContentState.Loading -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            LoadingIndicator(visible = true)
+                        }
+                    }
+
+                    GalleryContentState.Empty -> {
+                        EmptyState(
+                            title = "暂无照片",
+                            subtitle = "点击下方按钮开始扫描",
+                            modifier = Modifier.fillMaxSize(),
+                            action = {
+                                ActionButton(
+                                    text = "立即扫描",
+                                    onClick = onScanDefault
+                                )
+                            }
+                        )
+                    }
+
+                    GalleryContentState.Content -> {
+                        GalleryGrid(
+                            entries = entries,
+                            gridState = gridState,
+                            loadingMore = state.loadingMore,
+                            hasMore = state.hasMore,
+                            adminToken = state.authToken,
+                            onPhotoClick = onPhotoClick
+                        )
                     }
                 }
-
-                GalleryContentState.Empty -> {
-                    EmptyState(
-                        title = "暂无照片",
-                        subtitle = "点击下方按钮开始扫描",
-                        modifier = Modifier.fillMaxSize(),
-                        action = {
-                            ActionButton(
-                                text = "立即扫描",
-                                onClick = onScanDefault
-                            )
-                        }
-                    )
-                }
-
-                GalleryContentState.Content -> {
-                    GalleryGrid(
-                        entries = entries,
-                        gridState = gridState,
-                        loadingMore = state.loadingMore,
-                        hasMore = state.hasMore,
-                        adminToken = state.authToken,
-                        onPhotoClick = onPhotoClick
-                    )
-                }
             }
-        }
 
-        GroupModeSegment(
-            currentMode = state.groupMode,
-            onModeChange = onGroupModeChange,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 72.dp)
-        )
+            GroupModeSegment(
+                currentMode = state.groupMode,
+                onModeChange = onGroupModeChange,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    // 内容区已含 bottomBar 内边距，这里仅保留小间距让分组条更贴近 tab。
+                    .padding(bottom = 10.dp)
+            )
 
-        AnimatedVisibility(
-            visible = state.message.isNotEmpty(),
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 8.dp)
-        ) {
-            Surface(
-                color = Color(0xCC202B38),
-                shape = RoundedCornerShape(10.dp)
+            AnimatedVisibility(
+                visible = state.message.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
             ) {
-                Text(
-                    text = state.message,
-                    color = SegmentText,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
+                Surface(
+                    color = Color(0xCC202B38),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = state.message,
+                        color = SegmentText,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
     }
@@ -465,7 +496,7 @@ private fun GalleryGrid(
     loadingMore: Boolean,
     hasMore: Boolean,
     adminToken: String?,
-    onPhotoClick: (Long) -> Unit
+    onPhotoClick: (String) -> Unit
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
@@ -491,7 +522,7 @@ private fun GalleryGrid(
                         GalleryPhotoCell(
                             photo = entry.photo,
                             adminToken = adminToken,
-                            onClick = { onPhotoClick(entry.photo.id) }
+                            onClick = { onPhotoClick(entry.photo.uid) }
                         )
                     }
                 }
@@ -523,11 +554,18 @@ private fun GroupHeaderText(title: String) {
 
 @Composable
 private fun GalleryPhotoCell(
-    photo: PhotoItem,
+    photo: UnifiedPhotoItem,
     adminToken: String?,
     onClick: () -> Unit
 ) {
     val context = LocalContext.current
+    val modelData = photo.localUri ?: photo.cloudPath?.let { path ->
+        ApiConfig.buildPreviewUrl(
+            path = path,
+            size = "thumb",
+            token = adminToken
+        )
+    }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -536,22 +574,52 @@ private fun GalleryPhotoCell(
         shape = RoundedCornerShape(2.dp),
         color = Color(0xFF111A24)
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(
-                    ApiConfig.buildPreviewUrl(
-                        path = photo.path,
-                        size = "thumb",
-                        token = adminToken
-                    )
-                )
-                // 缩略图淡入，避免图片瞬间“跳出来”。
-                .crossfade(220)
-                .build(),
-            contentDescription = photo.fileName,
-            // 使用裁切填满卡片，避免留白。
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize()
+        Box(modifier = Modifier.fillMaxSize()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(modelData)
+                    // 缩略图淡入，避免图片瞬间“跳出来”。
+                    .crossfade(220)
+                    .build(),
+                contentDescription = photo.fileName,
+                // 使用裁切填满卡片，避免留白。
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            SyncStatusBadge(
+                status = photo.syncStatus,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SyncStatusBadge(
+    status: SyncStatus,
+    modifier: Modifier = Modifier
+) {
+    if (status == SyncStatus.LOCAL_ONLY) {
+        // 仅手机端不显示角标。
+        return
+    }
+    val (icon, color, desc) = when (status) {
+        SyncStatus.CLOUD_ONLY -> Triple(Icons.Default.Cloud, Color(0xCC2C6DCD), "仅云端")
+        SyncStatus.BOTH -> Triple(Icons.Default.Check, Color(0xCC2E8E62), "双端")
+        SyncStatus.LOCAL_ONLY -> Triple(Icons.Default.Cloud, Color.Transparent, "")
+    }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = color
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = desc,
+            tint = Color.White,
+            modifier = Modifier.padding(4.dp).size(12.dp)
         )
     }
 }
@@ -685,17 +753,17 @@ private data class WallHeader(
 ) : WallEntry
 
 private data class WallPhoto(
-    val photo: PhotoItem,
+    val photo: UnifiedPhotoItem,
     override val key: String
 ) : WallEntry
 
-private fun buildWallEntries(photos: List<PhotoItem>, mode: GroupMode): List<WallEntry> {
+private fun buildWallEntries(photos: List<UnifiedPhotoItem>, mode: GroupMode): List<WallEntry> {
     if (photos.isEmpty()) return emptyList()
     if (mode == GroupMode.NONE) {
-        return photos.map { WallPhoto(it, "photo-${it.id}") }
+        return photos.map { WallPhoto(it, "photo-${it.uid}") }
     }
 
-    val grouped = linkedMapOf<String, MutableList<PhotoItem>>()
+    val grouped = linkedMapOf<String, MutableList<UnifiedPhotoItem>>()
     photos.forEach { photo ->
         val key = groupKey(photo.modifiedTs, mode)
         grouped.getOrPut(key) { mutableListOf() }.add(photo)
@@ -703,7 +771,7 @@ private fun buildWallEntries(photos: List<PhotoItem>, mode: GroupMode): List<Wal
 
     return grouped.flatMap { (key, items) ->
         listOf(WallHeader(title = groupTitle(key, mode), key = "header-$key")) +
-            items.map { WallPhoto(it, "photo-${it.id}") }
+            items.map { WallPhoto(it, "photo-${it.uid}") }
     }
 }
 

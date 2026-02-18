@@ -1,6 +1,7 @@
 package com.example.photoapp.data.api
 
 import com.example.photoapp.data.model.*
+import okhttp3.RequestBody
 import retrofit2.Response
 import retrofit2.http.*
 
@@ -58,6 +59,26 @@ interface PhotoApi {
      */
     @GET("api/v1/admin/heic-tools")
     suspend fun heicTools(@Header("Authorization") auth: String): Response<HeicToolStatusResponse>
+
+    /**
+     * 获取备份状态
+     */
+    @GET("api/v1/admin/backup/status")
+    suspend fun backupStatus(@Header("Authorization") auth: String): Response<BackupStatusResponse>
+
+    /**
+     * 上传备份文件（请求体直接传文件二进制）
+     */
+    @POST("api/v1/admin/backup/upload")
+    suspend fun backupUpload(
+        @Header("Authorization") auth: String,
+        @Header("X-File-Name") fileNameHeader: String? = null,
+        @Query("relative_path") relativePath: String? = null,
+        @Query("modified_ts") modifiedTs: Long? = null,
+        @Query("album_name") albumName: String? = null,
+        @Query("file_name") fileName: String? = null,
+        @Body body: RequestBody
+    ): Response<BackupUploadResponse>
 
     /**
      * 系统信息

@@ -1,19 +1,29 @@
 package com.example.photoapp.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.ContentUris
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.photoapp.data.backup.BackupScheduler
 import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.local.AuthDataStore
+import com.example.photoapp.data.local.BackupDataStore
 import com.example.photoapp.data.model.*
 import com.example.photoapp.data.repository.ApiException
 import com.example.photoapp.data.repository.PhotoRepository
 import com.example.photoapp.data.repository.Result
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 照片分组模式
@@ -33,8 +43,9 @@ data class PhotoUiState(
     // 启动阶段是否已完成本地登录态恢复
     val authInitialized: Boolean = false,
     val loading: Boolean = false,
+    val pullRefreshing: Boolean = false,
     val loadingMore: Boolean = false,
-    val photos: List<PhotoItem> = emptyList(),
+    val galleryPhotos: List<UnifiedPhotoItem> = emptyList(), // 图库统一照片流（本地+云端）
     val message: String = "",
     val serverUrl: String = ApiConfig.getBaseUrl().removeSuffix("/"),
     val pageSize: Int = 60,
@@ -47,7 +58,14 @@ data class PhotoUiState(
     val currentUser: AdminMeResponse? = null,
     val scanJobs: List<ScanJobItem> = emptyList(),
     val roots: List<RootItem> = emptyList(),
-    val scanSettings: ScanSettingResponse? = null
+    val scanSettings: ScanSettingResponse? = null,
+    val backupStatus: BackupStatusResponse? = null,
+    val backupBuckets: List<BackupBucketItem> = emptyList(),
+    val selectedBackupBucketIds: Set<String> = emptySet(),
+    val autoBackupEnabled: Boolean = false,
+    val backupLastRunAt: Long? = null,
+    val backupLastMessage: String = "",
+    val backupRunning: Boolean = false
 )
 
 /**
@@ -59,8 +77,14 @@ class PhotoViewModel(
 
     // 认证持久化：保存 token、用户信息与服务器地址
     private val authDataStore = AuthDataStore(application)
+    // 备份配置持久化：保存目录选择、增量检查点与最近结果
+    private val backupDataStore = BackupDataStore(application)
     // 数据仓库：统一封装 API 调用与错误处理
     private val repository = PhotoRepository()
+    // 云端照片缓存：分页拉取后累积
+    private val cloudPhotoCache = mutableListOf<PhotoItem>()
+    // 本地照片缓存：每次 refresh 重建
+    private val localPhotoCache = mutableListOf<LocalPhotoItem>()
 
     var uiState by mutableStateOf(PhotoUiState())
         private set
@@ -68,6 +92,9 @@ class PhotoViewModel(
     init {
         viewModelScope.launch {
             restorePersistedState()
+            restoreBackupLocalState()
+            refreshBackupRunningState()
+            ensurePeriodicBackupRegistration()
             // 标记登录态恢复流程已完成，UI 可决定进入主界面或登录页。
             uiState = uiState.copy(authInitialized = true)
             refresh()
@@ -100,12 +127,19 @@ class PhotoViewModel(
     }
 
     fun refresh() {
+        refresh(isPullRefresh = false)
+    }
+
+    fun refresh(isPullRefresh: Boolean) {
         if (uiState.loading) return
         if (!uiState.isLoggedIn) {
+            cloudPhotoCache.clear()
+            localPhotoCache.clear()
             uiState = uiState.copy(
                 loading = false,
+                pullRefreshing = false,
                 loadingMore = false,
-                photos = emptyList(),
+                galleryPhotos = emptyList(),
                 nextPage = 1,
                 hasMore = true,
                 message = "请先登录后查看图库"
@@ -113,21 +147,35 @@ class PhotoViewModel(
             return
         }
 
-        uiState = uiState.copy(
-            loading = true,
-            loadingMore = false,
-            photos = emptyList(),
-            nextPage = 1,
-            hasMore = true,
-            message = ""
-        )
+        if (isPullRefresh && uiState.galleryPhotos.isNotEmpty()) {
+            // 下拉刷新时保留当前内容，仅展示顶部刷新动画。
+            uiState = uiState.copy(
+                loading = false,
+                pullRefreshing = true,
+                loadingMore = false,
+                nextPage = 1,
+                hasMore = true,
+                message = ""
+            )
+        } else {
+            uiState = uiState.copy(
+                loading = true,
+                pullRefreshing = false,
+                loadingMore = false,
+                galleryPhotos = emptyList(),
+                nextPage = 1,
+                hasMore = true,
+                message = ""
+            )
+        }
         viewModelScope.launch {
-            fetchPage(page = 1, initialLoad = true)
+            refreshLocalGalleryCache()
+            fetchPage(page = 1, initialLoad = !isPullRefresh)
         }
     }
 
     fun loadNextPage() {
-        if (uiState.loading || uiState.loadingMore || !uiState.hasMore) return
+        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore || !uiState.hasMore) return
 
         val page = uiState.nextPage
         uiState = uiState.copy(
@@ -149,12 +197,17 @@ class PhotoViewModel(
         when (result) {
             is Result.Success -> {
                 val items = result.data.items
-                val merged = mergeUniquePhotos(oldList = uiState.photos, newList = items)
+                if (page <= 1) {
+                    cloudPhotoCache.clear()
+                }
+                appendCloudPhotos(items)
+                val unified = buildUnifiedGalleryPhotos()
                 val hasMore = items.size >= uiState.pageSize
                 uiState = uiState.copy(
                     loading = false,
+                    pullRefreshing = false,
                     loadingMore = false,
-                    photos = merged,
+                    galleryPhotos = unified,
                     nextPage = if (hasMore) page + 1 else page,
                     hasMore = hasMore,
                     message = ""
@@ -167,7 +220,9 @@ class PhotoViewModel(
                 }
                 uiState = uiState.copy(
                     loading = false,
+                    pullRefreshing = false,
                     loadingMore = false,
+                    galleryPhotos = buildUnifiedGalleryPhotos(),
                     message = if (initialLoad) {
                         "加载失败: ${result.exception.message}"
                     } else {
@@ -227,6 +282,9 @@ class PhotoViewModel(
                                 message = "登录成功，欢迎 ${meResult.data.username}"
                             )
                             refresh()
+                            loadBackupServerStatus()
+                            refreshBackupBuckets()
+                            ensurePeriodicBackupRegistration()
                             onSuccess()
                         }
                         is Result.Error -> {
@@ -404,20 +462,123 @@ class PhotoViewModel(
         }
     }
 
+    // ==================== 手机备份 ====================
+
+    /**
+     * 刷新本地相册 bucket 列表
+     */
+    fun refreshBackupBuckets() {
+        val app = getApplication<Application>()
+        if (!hasPhotoReadPermission(app)) {
+            uiState = uiState.copy(
+                backupBuckets = emptyList(),
+                message = "未授予照片读取权限，无法读取手机相册目录"
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            val buckets = queryLocalBuckets()
+            // 清理已经不存在的 bucket 选择项，避免无效配置残留。
+            val validBucketIds = buckets.map { it.bucketId }.toSet()
+            val cleanedSelected = uiState.selectedBackupBucketIds.filterTo(mutableSetOf()) { id ->
+                validBucketIds.contains(id)
+            }
+            if (cleanedSelected != uiState.selectedBackupBucketIds) {
+                backupDataStore.saveSelectedBucketIds(cleanedSelected)
+            }
+
+            uiState = uiState.copy(
+                backupBuckets = buckets,
+                selectedBackupBucketIds = cleanedSelected
+            )
+        }
+    }
+
+    /**
+     * 切换备份目录选择
+     */
+    fun toggleBackupBucket(bucketId: String, checked: Boolean) {
+        val nextSelected = uiState.selectedBackupBucketIds.toMutableSet().apply {
+            if (checked) add(bucketId) else remove(bucketId)
+        }
+        uiState = uiState.copy(selectedBackupBucketIds = nextSelected)
+        viewModelScope.launch {
+            backupDataStore.saveSelectedBucketIds(nextSelected)
+        }
+    }
+
+    /**
+     * 开启/关闭自动备份
+     */
+    fun setAutoBackupEnabled(enabled: Boolean) {
+        uiState = uiState.copy(autoBackupEnabled = enabled)
+        viewModelScope.launch {
+            backupDataStore.saveAutoBackupEnabled(enabled)
+            ensurePeriodicBackupRegistration()
+        }
+    }
+
+    /**
+     * 立即触发一次后台备份
+     */
+    fun triggerBackupNow() {
+        val app = getApplication<Application>()
+        if (!uiState.isLoggedIn) {
+            uiState = uiState.copy(message = "请先登录后再执行备份")
+            return
+        }
+        if (!hasPhotoReadPermission(app)) {
+            uiState = uiState.copy(message = "请先授予照片读取权限")
+            return
+        }
+        if (uiState.selectedBackupBucketIds.isEmpty()) {
+            uiState = uiState.copy(message = "请先选择需要备份的相册目录")
+            return
+        }
+
+        BackupScheduler.enqueueManualBackup(app)
+        uiState = uiState.copy(
+            message = "已加入备份队列，稍后会在后台执行",
+            backupRunning = true
+        )
+        viewModelScope.launch {
+            refreshBackupRunningState()
+        }
+    }
+
+    /**
+     * 刷新备份状态（服务端 + 本地）
+     */
+    fun refreshBackupStatus() {
+        loadBackupServerStatus()
+        viewModelScope.launch {
+            restoreBackupLocalState()
+            refreshBackupRunningState()
+        }
+    }
+
     /**
      * 退出登录
      */
     fun logout() {
         viewModelScope.launch {
             authDataStore.clearAuth()
+            BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
         }
+        cloudPhotoCache.clear()
+        localPhotoCache.clear()
         uiState = uiState.copy(
             isLoggedIn = false,
             authToken = null,
             currentUser = null,
+            pullRefreshing = false,
+            galleryPhotos = emptyList(),
             scanJobs = emptyList(),
             roots = emptyList(),
             scanSettings = null,
+            backupStatus = null,
+            backupRunning = false,
             message = "已退出登录"
         )
         refresh()
@@ -425,12 +586,252 @@ class PhotoViewModel(
 
     // ==================== 私有方法 ====================
 
-    private fun mergeUniquePhotos(oldList: List<PhotoItem>, newList: List<PhotoItem>): List<PhotoItem> {
-        if (oldList.isEmpty()) return newList
+    private suspend fun restoreBackupLocalState() {
+        val selected = backupDataStore.selectedBucketIds.first()
+        val autoEnabled = backupDataStore.autoBackupEnabled.first()
+        val lastRunAt = backupDataStore.lastBackupAt.first()
+        val lastMessage = backupDataStore.lastBackupMessage.first().orEmpty()
+        uiState = uiState.copy(
+            selectedBackupBucketIds = selected,
+            autoBackupEnabled = autoEnabled,
+            backupLastRunAt = lastRunAt,
+            backupLastMessage = lastMessage
+        )
+    }
 
-        val existedIds = oldList.map { it.id }.toHashSet()
-        val appendList = newList.filter { item -> !existedIds.contains(item.id) }
-        return oldList + appendList
+    private fun loadBackupServerStatus() {
+        val token = uiState.authToken ?: return
+        viewModelScope.launch {
+            when (val result = repository.backupStatus(token)) {
+                is Result.Success -> {
+                    uiState = uiState.copy(backupStatus = result.data)
+                }
+
+                is Result.Error -> {
+                    if (result.exception is ApiException.Unauthorized) {
+                        clearAuthState("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    uiState = uiState.copy(
+                        message = "读取备份状态失败: ${result.exception.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshBackupRunningState() {
+        val app = getApplication<Application>()
+        val running = BackupScheduler.isBackupRunning(app)
+        uiState = uiState.copy(backupRunning = running)
+    }
+
+    private suspend fun ensurePeriodicBackupRegistration() {
+        val app = getApplication<Application>()
+        val shouldEnable = uiState.isLoggedIn && uiState.autoBackupEnabled && hasPhotoReadPermission(app)
+        BackupScheduler.setPeriodicBackupEnabled(app, shouldEnable)
+        refreshBackupRunningState()
+    }
+
+    private suspend fun queryLocalBuckets(): List<BackupBucketItem> = withContext(Dispatchers.IO) {
+        val resolver = getApplication<Application>().contentResolver
+        val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val projection = arrayOf(
+            MediaStore.Images.Media.BUCKET_ID,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.DATE_MODIFIED
+        )
+        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+
+        data class BucketAcc(
+            val bucketId: String, // bucket id
+            val bucketName: String, // bucket 名称
+            var photoCount: Int, // 计数
+            var latestTs: Long // 最近修改时间
+        )
+
+        val map = LinkedHashMap<String, BucketAcc>()
+        resolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
+            val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
+            val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+
+            while (cursor.moveToNext()) {
+                val bucketId = cursor.getString(idIndex) ?: continue
+                val bucketName = cursor.getString(nameIndex)?.ifBlank { "未命名相册" } ?: "未命名相册"
+                val modifiedTs = cursor.getLong(modifiedIndex)
+
+                val acc = map.getOrPut(bucketId) {
+                    BucketAcc(
+                        bucketId = bucketId,
+                        bucketName = bucketName,
+                        photoCount = 0,
+                        latestTs = modifiedTs
+                    )
+                }
+                acc.photoCount += 1
+                if (modifiedTs > acc.latestTs) {
+                    acc.latestTs = modifiedTs
+                }
+            }
+        }
+
+        map.values
+            .sortedByDescending { it.latestTs }
+            .map { acc ->
+                BackupBucketItem(
+                    bucketId = acc.bucketId,
+                    bucketName = acc.bucketName,
+                    photoCount = acc.photoCount,
+                    latestModifiedTs = acc.latestTs
+                )
+            }
+    }
+
+    fun hasPhotoReadPermission(): Boolean {
+        return hasPhotoReadPermission(getApplication())
+    }
+
+    private fun hasPhotoReadPermission(application: Application): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                application,
+                Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                application,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun appendCloudPhotos(newList: List<PhotoItem>) {
+        if (newList.isEmpty()) return
+        val existedIds = cloudPhotoCache.map { it.id }.toHashSet()
+        newList.forEach { item ->
+            if (!existedIds.contains(item.id)) {
+                cloudPhotoCache.add(item)
+            }
+        }
+    }
+
+    private suspend fun refreshLocalGalleryCache() {
+        localPhotoCache.clear()
+        localPhotoCache.addAll(queryLocalGalleryPhotos())
+    }
+
+    private suspend fun queryLocalGalleryPhotos(maxCount: Int = 2000): List<LocalPhotoItem> =
+        withContext(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            if (!hasPhotoReadPermission(app)) {
+                return@withContext emptyList()
+            }
+
+            val resolver = app.contentResolver
+            val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_MODIFIED,
+                MediaStore.Images.Media.SIZE
+            )
+            val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+
+            val out = mutableListOf<LocalPhotoItem>()
+            resolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
+                val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                val modifiedIndex =
+                    cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+                val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+
+                while (cursor.moveToNext() && out.size < maxCount) {
+                    val localId = cursor.getLong(idIndex)
+                    val fileName = cursor.getString(nameIndex).orEmpty()
+                    val modifiedTs = cursor.getLong(modifiedIndex)
+                    val fileSize = cursor.getLong(sizeIndex)
+                    if (fileName.isBlank() || fileSize <= 0L) continue
+
+                    val contentUri = ContentUris.withAppendedId(uri, localId).toString()
+                    out.add(
+                        LocalPhotoItem(
+                            localId = localId,
+                            fileName = fileName,
+                            fileSize = fileSize,
+                            modifiedTs = modifiedTs,
+                            contentUri = contentUri
+                        )
+                    )
+                }
+            }
+            out
+        }
+
+    private fun buildUnifiedGalleryPhotos(): List<UnifiedPhotoItem> {
+        val localByKey = LinkedHashMap<String, LocalPhotoItem>()
+        localPhotoCache.forEach { local ->
+            localByKey.putIfAbsent(buildMatchKey(local.fileName, local.fileSize, local.modifiedTs), local)
+        }
+
+        val cloudByKey = LinkedHashMap<String, PhotoItem>()
+        cloudPhotoCache.forEach { cloud ->
+            cloudByKey.putIfAbsent(buildMatchKey(cloud.fileName, cloud.fileSize, cloud.modifiedTs), cloud)
+        }
+
+        val allKeys = LinkedHashSet<String>()
+        allKeys.addAll(localByKey.keys)
+        allKeys.addAll(cloudByKey.keys)
+
+        return allKeys.mapNotNull { key ->
+            val local = localByKey[key]
+            val cloud = cloudByKey[key]
+            when {
+                local != null && cloud != null -> UnifiedPhotoItem(
+                    uid = "both-${cloud.id}-${local.localId}",
+                    matchKey = key,
+                    fileName = cloud.fileName.ifBlank { local.fileName },
+                    fileSize = cloud.fileSize,
+                    modifiedTs = maxOf(cloud.modifiedTs, local.modifiedTs),
+                    localUri = local.contentUri,
+                    cloudPath = cloud.path,
+                    cloudPhotoId = cloud.id,
+                    syncStatus = SyncStatus.BOTH
+                )
+
+                local != null -> UnifiedPhotoItem(
+                    uid = "local-${local.localId}",
+                    matchKey = key,
+                    fileName = local.fileName,
+                    fileSize = local.fileSize,
+                    modifiedTs = local.modifiedTs,
+                    localUri = local.contentUri,
+                    cloudPath = null,
+                    cloudPhotoId = null,
+                    syncStatus = SyncStatus.LOCAL_ONLY
+                )
+
+                cloud != null -> UnifiedPhotoItem(
+                    uid = "cloud-${cloud.id}",
+                    matchKey = key,
+                    fileName = cloud.fileName,
+                    fileSize = cloud.fileSize,
+                    modifiedTs = cloud.modifiedTs,
+                    localUri = null,
+                    cloudPath = cloud.path,
+                    cloudPhotoId = cloud.id,
+                    syncStatus = SyncStatus.CLOUD_ONLY
+                )
+
+                else -> null
+            }
+        }.sortedByDescending { it.modifiedTs }
+    }
+
+    private fun buildMatchKey(fileName: String, fileSize: Long, modifiedTs: Long): String {
+        val normalizedName = fileName.trim().lowercase()
+        val normalizedTs = if (modifiedTs > 10_000_000_000L) modifiedTs / 1000 else modifiedTs
+        return "$normalizedName|$fileSize|$normalizedTs"
     }
 
     private fun requireAuthToken(): String? {
@@ -463,6 +864,8 @@ class PhotoViewModel(
                     currentUser = meResult.data,
                     message = "已恢复登录：${meResult.data.username}"
                 )
+                loadBackupServerStatus()
+                refreshBackupBuckets()
             }
             is Result.Error -> {
                 clearAuthState("登录状态已过期，请重新登录")
@@ -482,15 +885,22 @@ class PhotoViewModel(
 
     private suspend fun clearAuthState(message: String) {
         authDataStore.clearAuth()
+        BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
+        cloudPhotoCache.clear()
+        localPhotoCache.clear()
         uiState = uiState.copy(
             loading = false,
+            pullRefreshing = false,
             loadingMore = false,
             isLoggedIn = false,
             authToken = null,
             currentUser = null,
+            galleryPhotos = emptyList(),
             scanJobs = emptyList(),
             roots = emptyList(),
             scanSettings = null,
+            backupStatus = null,
+            backupRunning = false,
             message = message
         )
     }
@@ -501,6 +911,7 @@ class PhotoViewModel(
     fun setCurrentUser(token: String, user: AdminMeResponse) {
         viewModelScope.launch {
             authDataStore.saveAuth(token, user)
+            ensurePeriodicBackupRegistration()
         }
         uiState = uiState.copy(
             isLoggedIn = true,

@@ -29,6 +29,8 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,7 +60,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.photoapp.data.api.ApiConfig
-import com.example.photoapp.data.model.PhotoItem
+import com.example.photoapp.data.model.SyncStatus
+import com.example.photoapp.data.model.UnifiedPhotoItem
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -71,7 +74,7 @@ import java.time.format.DateTimeFormatter
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ImmersivePhotoViewer(
-    photos: List<PhotoItem>,
+    photos: List<UnifiedPhotoItem>,
     startIndex: Int,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -105,7 +108,7 @@ fun ImmersivePhotoViewer(
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
-                key = { photos.getOrNull(it)?.id ?: it }
+                key = { photos.getOrNull(it)?.uid ?: it }
             ) { page ->
                 val photo = photos[page]
                 ZoomableImage(
@@ -177,7 +180,7 @@ fun ImmersivePhotoViewer(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ZoomableImage(
-    photo: PhotoItem,
+    photo: UnifiedPhotoItem,
     onTap: () -> Unit,
     modifier: Modifier = Modifier,
     adminToken: String? = null // 管理员 token，存在时走管理员图片接口
@@ -202,7 +205,7 @@ private fun ZoomableImage(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(photo.id) {
+            .pointerInput(photo.uid) {
                 detectTapGestures(
                     onTap = { onTap() },
                     onDoubleTap = {
@@ -234,10 +237,16 @@ private fun ZoomableImage(
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
-            model = if (adminToken.isNullOrBlank()) {
-                ApiConfig.buildRawPhotoUrl(photo.path)
+            model = if (!photo.localUri.isNullOrBlank()) {
+                photo.localUri
+            } else if (!photo.cloudPath.isNullOrBlank()) {
+                if (adminToken.isNullOrBlank()) {
+                    ApiConfig.buildRawPhotoUrl(photo.cloudPath)
+                } else {
+                    ApiConfig.buildAdminRawPhotoUrl(photo.cloudPath, adminToken)
+                }
             } else {
-                ApiConfig.buildAdminRawPhotoUrl(photo.path, adminToken)
+                null
             },
             contentDescription = photo.fileName,
             contentScale = ContentScale.Fit,
@@ -344,7 +353,7 @@ private fun ViewerTopBar(
  */
 @Composable
 private fun ViewerBottomBar(
-    photo: PhotoItem?,
+    photo: UnifiedPhotoItem?,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -364,6 +373,7 @@ private fun ViewerBottomBar(
                     fontSize = 14.sp,
                     modifier = Modifier.padding(bottom = 4.dp)
                 )
+                SyncStatusIcon(status = it.syncStatus)
             }
         }
     }
@@ -372,13 +382,28 @@ private fun ViewerBottomBar(
 /**
  * 格式化照片信息
  */
-private fun formatPhotoInfo(photo: PhotoItem): String {
+private fun formatPhotoInfo(photo: UnifiedPhotoItem): String {
     val date = Instant.ofEpochSecond(photo.modifiedTs)
         .atZone(ZoneId.systemDefault())
         .toLocalDateTime()
         .format(DateTimeFormatter.ofPattern("yyyy年MM月dd日 HH:mm"))
     val size = formatFileSize(photo.fileSize)
     return "$date · $size"
+}
+
+@Composable
+private fun SyncStatusIcon(status: SyncStatus) {
+    val (icon, desc) = when (status) {
+        SyncStatus.LOCAL_ONLY -> return // 仅手机端不显示图标
+        SyncStatus.CLOUD_ONLY -> Icons.Default.Cloud to "仅云端"
+        SyncStatus.BOTH -> Icons.Default.Check to "双端"
+    }
+    Icon(
+        imageVector = icon,
+        contentDescription = desc,
+        tint = Color.White.copy(alpha = 0.78f),
+        modifier = Modifier.size(14.dp)
+    )
 }
 
 /**
