@@ -129,8 +129,19 @@ interface PhotoApi {
     suspend fun adminListPhotos(
         @Header("Authorization") auth: String,
         @Query("page") page: Int = 1,
-        @Query("page_size") pageSize: Int = 30
+        @Query("page_size") pageSize: Int = 30,
+        @Query("anchor_day") anchorDay: String? = null,
+        @Query("anchor_mode") anchorMode: String? = null
     ): Response<PhotoListResponse>
+
+    /**
+     * 获取照片时间轴（按天）
+     */
+    @GET("api/v1/admin/photos-timeline")
+    suspend fun adminPhotosTimeline(
+        @Header("Authorization") auth: String,
+        @Query("mode") mode: String = "day"
+    ): Response<PhotoTimelineResponse>
 
     /**
      * 列出相册根目录（仅启用目录）

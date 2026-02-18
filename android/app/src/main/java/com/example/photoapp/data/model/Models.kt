@@ -93,6 +93,24 @@ data class PhotoListResponse(
 )
 
 /**
+ * 时间轴日期桶（按天）
+ */
+data class PhotoTimelineDayItem(
+    val day: String, // yyyy-MM-dd
+    val count: Int // 当天照片数量
+)
+
+/**
+ * 照片时间轴响应
+ */
+data class PhotoTimelineResponse(
+    @SerializedName("min_day") val minDay: String?,
+    @SerializedName("max_day") val maxDay: String?,
+    val days: List<PhotoTimelineDayItem>,
+    @SerializedName("total_photos") val totalPhotos: Int
+)
+
+/**
  * 地理照片条目
  */
 data class GeoPhotoItem(
@@ -338,7 +356,9 @@ data class ScanRequest(
  */
 data class PhotoListQuery(
     val page: Int = 1,
-    @SerializedName("page_size") val pageSize: Int = 30
+    @SerializedName("page_size") val pageSize: Int = 30,
+    @SerializedName("anchor_day") val anchorDay: String? = null,
+    @SerializedName("anchor_mode") val anchorMode: String? = null
 )
 
 /**

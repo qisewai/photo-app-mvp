@@ -157,8 +157,29 @@ class PhotoRepository {
     /**
      * 列出照片（管理员）
      */
-    suspend fun adminListPhotos(token: String, page: Int = 1, pageSize: Int = 30): Result<PhotoListResponse> = withContext(Dispatchers.IO) {
-        safeApiCall { api.adminListPhotos(ApiConfig.buildAuthHeader(token), page, pageSize) }
+    suspend fun adminListPhotos(
+        token: String,
+        page: Int = 1,
+        pageSize: Int = 30,
+        anchorDay: String? = null,
+        anchorMode: String? = null
+    ): Result<PhotoListResponse> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.adminListPhotos(
+                auth = ApiConfig.buildAuthHeader(token),
+                page = page,
+                pageSize = pageSize,
+                anchorDay = anchorDay,
+                anchorMode = anchorMode
+            )
+        }
+    }
+
+    /**
+     * 获取图库时间轴（按天）
+     */
+    suspend fun adminPhotosTimeline(token: String, mode: String = "day"): Result<PhotoTimelineResponse> = withContext(Dispatchers.IO) {
+        safeApiCall { api.adminPhotosTimeline(ApiConfig.buildAuthHeader(token), mode) }
     }
 
     /**

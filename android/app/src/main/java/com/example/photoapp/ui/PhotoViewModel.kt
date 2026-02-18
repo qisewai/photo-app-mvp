@@ -50,7 +50,12 @@ data class PhotoUiState(
     val serverUrl: String = ApiConfig.getBaseUrl().removeSuffix("/"),
     val pageSize: Int = 60,
     val nextPage: Int = 1,
+    val prevPage: Int = 0, // 上一页页码（用于向“更新”方向补页）
     val hasMore: Boolean = true,
+    val hasMoreNewer: Boolean = false, // 是否还能向“更新”方向加载
+    val timelineMinDay: String? = null, // 云端时间轴最早日期（yyyy-MM-dd）
+    val timelineMaxDay: String? = null, // 云端时间轴最晚日期（yyyy-MM-dd）
+    val timelineDays: List<PhotoTimelineDayItem> = emptyList(), // 云端有照片的日期桶
     val groupMode: GroupMode = GroupMode.DAY,
     // 相册（按文件夹）浏览状态
     val albumLoading: Boolean = false,
@@ -86,6 +91,13 @@ data class PhotoUiState(
 class PhotoViewModel(
     application: Application
 ) : AndroidViewModel(application) {
+    // 页面请求方向：用于同一 fetch 方法处理“重置/向旧分页/向新分页/按日期跳转”。
+    private enum class PageLoadDirection {
+        RESET,
+        OLDER,
+        NEWER,
+        SEEK
+    }
 
     // 认证持久化：保存 token、用户信息与服务器地址
     private val authDataStore = AuthDataStore(application)
@@ -153,7 +165,12 @@ class PhotoViewModel(
                 loadingMore = false,
                 galleryPhotos = emptyList(),
                 nextPage = 1,
+                prevPage = 0,
                 hasMore = true,
+                hasMoreNewer = false,
+                timelineMinDay = null,
+                timelineMaxDay = null,
+                timelineDays = emptyList(),
                 message = "请先登录后查看图库"
             )
             return
@@ -166,7 +183,9 @@ class PhotoViewModel(
                 pullRefreshing = true,
                 loadingMore = false,
                 nextPage = 1,
+                prevPage = 0,
                 hasMore = true,
+                hasMoreNewer = false,
                 message = ""
             )
         } else {
@@ -176,13 +195,21 @@ class PhotoViewModel(
                 loadingMore = false,
                 galleryPhotos = emptyList(),
                 nextPage = 1,
+                prevPage = 0,
                 hasMore = true,
+                hasMoreNewer = false,
                 message = ""
             )
         }
         viewModelScope.launch {
             refreshLocalGalleryCache()
-            fetchPage(page = 1, initialLoad = !isPullRefresh)
+            loadGalleryTimeline()
+            fetchPage(
+                page = 1,
+                initialLoad = !isPullRefresh,
+                resetCache = true,
+                direction = PageLoadDirection.RESET
+            )
         }
     }
 
@@ -195,33 +222,157 @@ class PhotoViewModel(
             message = ""
         )
         viewModelScope.launch {
-            fetchPage(page = page, initialLoad = false)
+            fetchPage(
+                page = page,
+                initialLoad = false,
+                direction = PageLoadDirection.OLDER
+            )
         }
     }
 
-    private suspend fun fetchPage(page: Int, initialLoad: Boolean) {
+    fun loadPreviousPage() {
+        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore) return
+        if (!uiState.hasMoreNewer || uiState.prevPage <= 0) return
+
+        val page = uiState.prevPage
+        uiState = uiState.copy(
+            loadingMore = true,
+            message = ""
+        )
+        viewModelScope.launch {
+            fetchPage(
+                page = page,
+                initialLoad = false,
+                direction = PageLoadDirection.NEWER
+            )
+        }
+    }
+
+    fun seekToDay(day: String) {
+        if (!uiState.isLoggedIn) return
+        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore) return
+        if (day.isBlank()) return
+
+        // 根据时间轴估算锚点所在全局页码，用于后续向上补页。
+        val anchorPageHint = estimateAnchorPage(day)
+        uiState = uiState.copy(
+            loadingMore = true,
+            message = ""
+        )
+        viewModelScope.launch {
+            fetchPage(
+                page = 1,
+                initialLoad = false,
+                anchorDay = day,
+                anchorMode = "day",
+                resetCache = true,
+                direction = PageLoadDirection.SEEK,
+                anchorPageHint = anchorPageHint
+            )
+        }
+    }
+
+    private fun estimateAnchorPage(day: String): Int {
+        val pageSize = uiState.pageSize.coerceAtLeast(1)
+        if (uiState.timelineDays.isEmpty()) return 1
+        // ISO 日期字符串可直接按字典序比较。
+        val newerCount = uiState.timelineDays
+            .asSequence()
+            .filter { it.day > day }
+            .sumOf { it.count.coerceAtLeast(0) }
+        return (newerCount / pageSize) + 1
+    }
+
+    private suspend fun loadGalleryTimeline() {
+        val token = uiState.authToken ?: return
+        when (val result = repository.adminPhotosTimeline(token, mode = "day")) {
+            is Result.Success -> {
+                uiState = uiState.copy(
+                    timelineMinDay = result.data.minDay,
+                    timelineMaxDay = result.data.maxDay,
+                    timelineDays = result.data.days
+                )
+            }
+
+            is Result.Error -> {
+                if (result.exception is ApiException.Unauthorized) {
+                    clearAuthState("登录状态已失效，请重新登录")
+                    return
+                }
+                // 时间轴加载失败不阻断列表加载，保留旧数据继续浏览。
+                uiState = uiState.copy(message = "时间轴加载失败: ${result.exception.message}")
+            }
+        }
+    }
+
+    private suspend fun fetchPage(
+        page: Int,
+        initialLoad: Boolean,
+        anchorDay: String? = null,
+        anchorMode: String? = null,
+        resetCache: Boolean = false,
+        direction: PageLoadDirection = PageLoadDirection.OLDER,
+        anchorPageHint: Int? = null
+    ) {
         val token = uiState.authToken
         if (token.isNullOrBlank()) {
             clearAuthState("登录状态已失效，请重新登录")
             return
         }
-        val result = repository.adminListPhotos(token, page, uiState.pageSize)
+        val result = repository.adminListPhotos(
+            token = token,
+            page = page,
+            pageSize = uiState.pageSize,
+            anchorDay = anchorDay,
+            anchorMode = anchorMode
+        )
         when (result) {
             is Result.Success -> {
                 val items = result.data.items
-                if (page <= 1) {
+                if (resetCache) {
                     cloudPhotoCache.clear()
                 }
                 appendCloudPhotos(items)
                 val unified = buildUnifiedGalleryPhotos()
-                val hasMore = items.size >= uiState.pageSize
+                val hasMoreOlder = items.size >= uiState.pageSize
+                val effectiveAnchorPage = anchorPageHint?.coerceAtLeast(1) ?: 1
+                val nextPageValue = when (direction) {
+                    PageLoadDirection.SEEK -> {
+                        if (hasMoreOlder) effectiveAnchorPage + 1 else effectiveAnchorPage
+                    }
+                    PageLoadDirection.OLDER -> {
+                        if (hasMoreOlder) page + 1 else page
+                    }
+                    PageLoadDirection.RESET -> {
+                        if (hasMoreOlder) page + 1 else page
+                    }
+                    PageLoadDirection.NEWER -> uiState.nextPage
+                }
+                val prevPageValue = when (direction) {
+                    PageLoadDirection.SEEK -> (effectiveAnchorPage - 1).coerceAtLeast(0)
+                    PageLoadDirection.NEWER -> (page - 1).coerceAtLeast(0)
+                    PageLoadDirection.RESET -> 0
+                    PageLoadDirection.OLDER -> uiState.prevPage
+                }
+                val hasMoreNewer = when (direction) {
+                    PageLoadDirection.SEEK -> effectiveAnchorPage > 1
+                    PageLoadDirection.NEWER -> page > 1
+                    PageLoadDirection.RESET -> false
+                    PageLoadDirection.OLDER -> uiState.hasMoreNewer
+                }
+                val hasMoreOlderState = when (direction) {
+                    PageLoadDirection.NEWER -> uiState.hasMore
+                    else -> hasMoreOlder
+                }
                 uiState = uiState.copy(
                     loading = false,
                     pullRefreshing = false,
                     loadingMore = false,
                     galleryPhotos = unified,
-                    nextPage = if (hasMore) page + 1 else page,
-                    hasMore = hasMore,
+                    nextPage = nextPageValue,
+                    prevPage = prevPageValue,
+                    hasMore = hasMoreOlderState,
+                    hasMoreNewer = hasMoreNewer,
                     message = ""
                 )
             }
@@ -235,10 +386,10 @@ class PhotoViewModel(
                     pullRefreshing = false,
                     loadingMore = false,
                     galleryPhotos = buildUnifiedGalleryPhotos(),
-                    message = if (initialLoad) {
-                        "加载失败: ${result.exception.message}"
-                    } else {
-                        "分页加载失败: ${result.exception.message}"
+                    message = when {
+                        !anchorDay.isNullOrBlank() -> "日期跳转失败: ${result.exception.message}"
+                        initialLoad -> "加载失败: ${result.exception.message}"
+                        else -> "分页加载失败: ${result.exception.message}"
                     }
                 )
             }
@@ -708,6 +859,13 @@ class PhotoViewModel(
             currentUser = null,
             pullRefreshing = false,
             galleryPhotos = emptyList(),
+            nextPage = 1,
+            prevPage = 0,
+            hasMore = true,
+            hasMoreNewer = false,
+            timelineMinDay = null,
+            timelineMaxDay = null,
+            timelineDays = emptyList(),
             albumLoading = false,
             albumLoadingMore = false,
             albumRoots = emptyList(),
@@ -1134,6 +1292,13 @@ class PhotoViewModel(
             authToken = null,
             currentUser = null,
             galleryPhotos = emptyList(),
+            nextPage = 1,
+            prevPage = 0,
+            hasMore = true,
+            hasMoreNewer = false,
+            timelineMinDay = null,
+            timelineMaxDay = null,
+            timelineDays = emptyList(),
             albumRoots = emptyList(),
             selectedAlbumRootId = null,
             albumCurrentFolder = "",

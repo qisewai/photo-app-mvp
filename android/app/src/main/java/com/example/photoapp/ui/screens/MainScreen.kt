@@ -5,6 +5,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -39,6 +40,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -98,15 +101,17 @@ import com.example.photoapp.ui.components.LoadingIndicator
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.time.temporal.WeekFields
 import java.util.Locale
-import kotlin.math.roundToInt
 
 private val GalleryBackground = Color(0xFF0B1118)
 private val SegmentedBackground = Color(0xCC151F2C)
@@ -114,6 +119,9 @@ private val SegmentSelected = Color(0xFF2D3A4C)
 private val SegmentText = Color(0xFFD7DEE9)
 private val PullRefreshTriggerDistance = 36.dp
 private val GalleryLabelStartPadding = 10.dp
+private val GalleryGridTopPadding = 4.dp
+private val GalleryGridBottomPadding = 126.dp
+private val QuickScrubberBottomPadding = 8.dp
 
 /**
  * 主界面导航
@@ -275,6 +283,13 @@ fun ModernPhotoScreen(
                     hasMore = state.hasMore,
                     onLoadMore = { viewModel.loadNextPage() }
                 )
+                ReversePagingEffect(
+                    gridState = galleryGridState,
+                    loading = state.loading,
+                    loadingMore = state.loadingMore,
+                    hasMoreNewer = state.hasMoreNewer,
+                    onLoadPrevious = { viewModel.loadPreviousPage() }
+                )
 
                 GalleryTabContent(
                     state = state,
@@ -287,7 +302,8 @@ fun ModernPhotoScreen(
                     },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
                     onScanDefault = { viewModel.scanDefaultDir() },
-                    onPullRefresh = { viewModel.refresh(isPullRefresh = true) }
+                    onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
+                    onSeekDay = { day -> viewModel.seekToDay(day) }
                 )
             }
 
@@ -469,7 +485,8 @@ private fun GalleryTabContent(
     onPhotoClick: (String) -> Unit,
     onGroupModeChange: (GroupMode) -> Unit,
     onScanDefault: () -> Unit,
-    onPullRefresh: () -> Unit
+    onPullRefresh: () -> Unit,
+    onSeekDay: (String) -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
@@ -484,24 +501,22 @@ private fun GalleryTabContent(
     var hideScrubberJob by remember { mutableStateOf<Job?>(null) }
     var showQuickScrubber by remember { mutableStateOf(false) }
     var scrubberDragging by remember { mutableStateOf(false) }
-    val groupAnchors = remember(entries, state.groupMode) {
-        if (state.groupMode == GroupMode.NONE) {
-            emptyList()
-        } else {
-            buildGroupAnchors(entries)
+    val timelineRange = remember(state.timelineMinDay, state.timelineMaxDay) {
+        buildTimelineRange(state.timelineMinDay, state.timelineMaxDay)
+    }
+    val currentVisibleDayKey by remember(entries, gridState) {
+        derivedStateOf {
+            resolveCurrentVisibleDayKey(entries, gridState)
         }
     }
-    val currentAnchorIndex by remember(groupAnchors, gridState.firstVisibleItemIndex) {
+    val passiveScrubberRatio by remember(currentVisibleDayKey, timelineRange) {
         derivedStateOf {
-            resolveCurrentGroupAnchorIndex(
-                anchors = groupAnchors,
-                firstVisibleIndex = gridState.firstVisibleItemIndex
-            )
+            timelineRange?.let { ratioForDay(it, currentVisibleDayKey) } ?: 0f
         }
     }
 
     fun showScrubberTemporarily() {
-        if (groupAnchors.size <= 1) return
+        if (timelineRange == null || timelineRange.spanDays <= 0L) return
         showQuickScrubber = true
         hideScrubberJob?.cancel()
         if (!scrubberDragging) {
@@ -512,6 +527,18 @@ private fun GalleryTabContent(
                 }
             }
         }
+    }
+
+    LaunchedEffect(gridState, timelineRange?.spanDays) {
+        if (timelineRange == null || timelineRange.spanDays <= 0L) return@LaunchedEffect
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        }
+            .drop(1)
+            .distinctUntilChanged()
+            .collect {
+                showScrubberTemporarily()
+            }
     }
 
     SwipeRefresh(
@@ -536,14 +563,6 @@ private fun GalleryTabContent(
             modifier = Modifier
                 .fillMaxSize()
                 .background(GalleryBackground)
-                .pointerInput(groupAnchors.size) {
-                    if (groupAnchors.size <= 1) return@pointerInput
-                    detectTapGestures(
-                        onTap = {
-                            showScrubberTemporarily()
-                        }
-                    )
-                }
         ) {
             // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
             Crossfade(
@@ -597,18 +616,18 @@ private fun GalleryTabContent(
                     .padding(bottom = 10.dp)
             )
 
-            if (groupAnchors.size > 1 && showQuickScrubber) {
+            if (timelineRange != null && timelineRange.spanDays > 0L && showQuickScrubber) {
                 DateQuickScrubber(
-                    anchors = groupAnchors,
-                    currentIndex = currentAnchorIndex,
-                    onSelectIndex = { targetIndex ->
-                        val targetEntryIndex = groupAnchors
-                            .getOrNull(targetIndex)
-                            ?.entryIndex
-                            ?: return@DateQuickScrubber
+                    timelineRange = timelineRange,
+                    currentRatio = passiveScrubberRatio,
+                    labelForDay = { dayKey ->
+                        buildScrubberBubbleLabel(dayKey)
+                    },
+                    onSeekDay = { targetDay ->
                         quickJumpJob?.cancel()
                         quickJumpJob = scope.launch {
-                            gridState.scrollToItem(targetEntryIndex)
+                            onSeekDay(targetDay)
+                            gridState.scrollToItem(0)
                         }
                     },
                     onInteract = {
@@ -622,7 +641,12 @@ private fun GalleryTabContent(
                     },
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = 2.dp, top = 10.dp, bottom = 120.dp)
+                        .padding(
+                            end = 2.dp,
+                            top = GalleryGridTopPadding,
+                            // 滑块轨道贴近 tab 上沿，不跟随照片墙的额外底部留白。
+                            bottom = QuickScrubberBottomPadding
+                        )
                 )
             }
 
@@ -1041,7 +1065,12 @@ private fun GalleryGrid(
         columns = GridCells.Fixed(3),
         state = gridState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 126.dp),
+        contentPadding = PaddingValues(
+            start = 4.dp,
+            end = 4.dp,
+            top = GalleryGridTopPadding,
+            bottom = GalleryGridBottomPadding
+        ),
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
@@ -1097,99 +1126,140 @@ private fun GroupHeaderText(title: String) {
 
 @Composable
 private fun DateQuickScrubber(
-    anchors: List<GroupAnchor>,
-    currentIndex: Int,
-    onSelectIndex: (Int) -> Unit,
+    timelineRange: TimelineRange,
+    currentRatio: Float,
+    labelForDay: (String) -> String,
+    onSeekDay: (String) -> Unit,
     onInteract: () -> Unit,
     onDraggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (anchors.isEmpty()) return
+    if (timelineRange.spanDays <= 0L) return
 
-    val density = LocalDensity.current
-    val safeCurrentIndex = currentIndex.coerceIn(0, anchors.lastIndex)
+    val safeCurrentRatio = currentRatio.coerceIn(0f, 1f)
     var railHeightPx by remember { mutableStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
-    var previewIndex by remember { mutableStateOf(safeCurrentIndex) }
+    var previewRatio by remember { mutableStateOf(safeCurrentRatio) }
+    val density = LocalDensity.current
+    val trackTouchWidth = 44.dp
+    val handleWidth = 36.dp
+    val handleHeight = 52.dp
+    val blueStripWidth = 3.dp
+    val blueStripHeight = 58.dp
+    val handleHeightPx = with(density) { handleHeight.toPx() }
+    val blueStripHeightPx = with(density) { blueStripHeight.toPx() }
 
-    LaunchedEffect(safeCurrentIndex, dragging) {
+    LaunchedEffect(safeCurrentRatio, dragging) {
         if (!dragging) {
-            previewIndex = safeCurrentIndex
+            previewRatio = safeCurrentRatio
         }
     }
 
-    fun indexFromY(y: Float): Int {
-        if (anchors.size <= 1) return 0
-        val ratio = (y / railHeightPx).coerceIn(0f, 1f)
-        return (ratio * anchors.lastIndex).roundToInt().coerceIn(0, anchors.lastIndex)
+    fun ratioFromY(y: Float): Float {
+        val effectiveTravel = (railHeightPx - handleHeightPx).coerceAtLeast(1f)
+        val centered = (y - handleHeightPx / 2f).coerceIn(0f, effectiveTravel)
+        return (centered / effectiveTravel).coerceIn(0f, 1f)
     }
 
-    fun selectByY(y: Float) {
+    fun updatePreviewByY(y: Float) {
         onInteract()
-        val index = indexFromY(y)
-        if (index != previewIndex) {
-            previewIndex = index
-            onSelectIndex(index)
-        }
+        previewRatio = ratioFromY(y)
     }
 
-    val activeIndex = if (dragging) previewIndex else safeCurrentIndex
-    val thumbSize = 14.dp
-    val thumbSizePx = with(density) { thumbSize.toPx() }
-    val thumbTravelPx = (railHeightPx - thumbSizePx).coerceAtLeast(0f)
-    val thumbProgress = if (anchors.size <= 1) 0f else activeIndex.toFloat() / anchors.lastIndex
-    val thumbTranslationY = thumbTravelPx * thumbProgress
+    fun dayKeyForRatio(ratio: Float): String {
+        val day = resolveDayFromRatio(timelineRange, ratio)
+        return day.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    }
 
-    Row(
+    fun commitSeek(ratio: Float) {
+        onSeekDay(dayKeyForRatio(ratio))
+    }
+
+    val activeRatioTarget = if (dragging) previewRatio else safeCurrentRatio
+    // 被动滚动时做短时插值，避免滑块跳动感。
+    val activeRatio by animateFloatAsState(
+        targetValue = activeRatioTarget,
+        animationSpec = tween(durationMillis = 70),
+        label = "quick_scrubber_ratio"
+    )
+    val activeDayKey = if (dragging) dayKeyForRatio(previewRatio) else dayKeyForRatio(activeRatio)
+    val thumbTravelPx = (railHeightPx - handleHeightPx).coerceAtLeast(0f)
+    val blueStripTravelPx = (railHeightPx - blueStripHeightPx).coerceAtLeast(0f)
+    val thumbTranslationY = thumbTravelPx * activeRatio
+    val blueStripTranslationY = blueStripTravelPx * activeRatio
+    var bubbleHeightPx by remember { mutableStateOf(0f) }
+    val bubbleTranslationY = if (bubbleHeightPx <= 0f) {
+        thumbTranslationY
+    } else {
+        (thumbTranslationY + (handleHeightPx - bubbleHeightPx) / 2f)
+            .coerceIn(0f, (railHeightPx - bubbleHeightPx).coerceAtLeast(0f))
+    }
+
+    Box(
         modifier = modifier
-            .width(92.dp)
-            .fillMaxHeight(),
-        horizontalArrangement = Arrangement.End,
-        verticalAlignment = Alignment.CenterVertically
+            .width(188.dp)
+            .fillMaxHeight()
     ) {
-        AnimatedVisibility(visible = dragging, enter = fadeIn(), exit = fadeOut()) {
+        AnimatedVisibility(
+            visible = dragging,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(end = 38.dp)
+                .graphicsLayer {
+                    translationY = bubbleTranslationY
+                }
+                .onSizeChanged { bubbleHeightPx = it.height.toFloat() }
+        ) {
             Surface(
                 color = Color(0xF0222D3A),
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Text(
-                    text = anchors[activeIndex].title,
+                    text = labelForDay(activeDayKey),
                     color = Color.White,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    maxLines = 2,
+                    overflow = TextOverflow.Clip,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                 )
             }
         }
-        Spacer(modifier = Modifier.size(6.dp))
+
         Box(
             modifier = Modifier
                 // 仅保留滑块命中区域，不渲染轨道线。
-                .width(24.dp)
+                .width(trackTouchWidth)
                 .fillMaxHeight()
+                .align(Alignment.CenterEnd)
                 .onSizeChanged { size ->
                     railHeightPx = size.height.toFloat().coerceAtLeast(1f)
                 }
-                .pointerInput(anchors) {
+                .pointerInput(timelineRange) {
                     detectTapGestures { offset ->
-                        selectByY(offset.y)
+                        val ratio = ratioFromY(offset.y)
+                        previewRatio = ratio
+                        onInteract()
+                        commitSeek(ratio)
                     }
                 }
-                .pointerInput(anchors) {
+                .pointerInput(timelineRange) {
                     detectDragGestures(
                         onDragStart = { startOffset ->
                             dragging = true
                             onDraggingChange(true)
-                            selectByY(startOffset.y)
+                            updatePreviewByY(startOffset.y)
                         },
                         onDrag = { change, _ ->
                             change.consume()
-                            selectByY(change.position.y)
+                            updatePreviewByY(change.position.y)
                         },
                         onDragEnd = {
+                            val ratio = previewRatio
                             dragging = false
                             onDraggingChange(false)
+                            commitSeek(ratio)
                         },
                         onDragCancel = {
                             dragging = false
@@ -1198,16 +1268,54 @@ private fun DateQuickScrubber(
                     )
                 }
         ) {
+            // 右侧蓝色细条，模拟参考样式的边缘高亮。
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .width(blueStripWidth)
+                    .height(blueStripHeight)
+                    .graphicsLayer {
+                        translationY = blueStripTranslationY
+                    }
+                    .background(Color(0xFF1E8BFF))
+            )
             Surface(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .size(14.dp)
+                    // 右侧贴边，形成“左圆右直角”的把手视觉。
+                    .align(Alignment.TopEnd)
+                    .width(handleWidth)
+                    .height(handleHeight)
                     .graphicsLayer {
                         translationY = thumbTranslationY
+                        alpha = if (dragging) 1f else 0.94f
                     },
-                shape = RoundedCornerShape(999.dp),
-                color = Color(0xFFD7DEE9)
-            ) {}
+                shape = RoundedCornerShape(
+                    topStart = 14.dp,
+                    topEnd = 0.dp,
+                    bottomStart = 14.dp,
+                    bottomEnd = 0.dp
+                ),
+                color = Color(0xE62C3442)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = "上一个日期",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = "下一个日期",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -1402,6 +1510,33 @@ private fun InfinitePagingEffect(
     }
 }
 
+@Composable
+private fun ReversePagingEffect(
+    gridState: LazyGridState,
+    loading: Boolean,
+    loadingMore: Boolean,
+    hasMoreNewer: Boolean,
+    onLoadPrevious: () -> Unit
+) {
+    val latestLoadPrevious by rememberUpdatedState(newValue = onLoadPrevious)
+    LaunchedEffect(gridState, loading, loadingMore, hasMoreNewer) {
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        }
+            .map { (index, offset) ->
+                // 靠近顶部时触发向“更新”方向补页。
+                index <= 6 && offset <= 80
+            }
+            .distinctUntilChanged()
+            .filter { shouldTrigger -> shouldTrigger }
+            .collect {
+                if (!loading && !loadingMore && hasMoreNewer) {
+                    latestLoadPrevious()
+                }
+            }
+    }
+}
+
 // 图库流条目
 private sealed interface WallEntry {
     val key: String
@@ -1412,15 +1547,16 @@ private data class WallHeader(
     override val key: String
 ) : WallEntry
 
-private data class GroupAnchor(
-    val entryIndex: Int,
-    val title: String
-)
-
 private data class WallPhoto(
     val photo: UnifiedPhotoItem,
     override val key: String
 ) : WallEntry
+
+private data class TimelineRange(
+    val minDay: LocalDate, // 时间轴起点（含）
+    val maxDay: LocalDate, // 时间轴终点（含）
+    val spanDays: Long // 日期跨度（天）
+)
 
 private fun buildWallEntries(photos: List<UnifiedPhotoItem>, mode: GroupMode): List<WallEntry> {
     if (photos.isEmpty()) return emptyList()
@@ -1483,35 +1619,6 @@ private fun groupTitle(key: String, mode: GroupMode): String {
     }
 }
 
-private fun buildGroupAnchors(entries: List<WallEntry>): List<GroupAnchor> {
-    if (entries.isEmpty()) return emptyList()
-    val out = mutableListOf<GroupAnchor>()
-    entries.forEachIndexed { index, entry ->
-        if (entry is WallHeader) {
-            out += GroupAnchor(
-                entryIndex = index,
-                title = entry.title
-            )
-        }
-    }
-    return out
-}
-
-private fun resolveCurrentGroupAnchorIndex(
-    anchors: List<GroupAnchor>,
-    firstVisibleIndex: Int
-): Int {
-    if (anchors.isEmpty()) return 0
-    val safeIndex = firstVisibleIndex.coerceAtLeast(0)
-    var result = 0
-    anchors.forEachIndexed { index, anchor ->
-        if (anchor.entryIndex <= safeIndex) {
-            result = index
-        }
-    }
-    return result
-}
-
 private fun resolveCurrentGroupTitle(
     entries: List<WallEntry>,
     firstVisibleIndex: Int
@@ -1525,4 +1632,80 @@ private fun resolveCurrentGroupTitle(
         }
     }
     return null
+}
+
+private fun buildTimelineRange(minDay: String?, maxDay: String?): TimelineRange? {
+    val min = parseDayKey(minDay) ?: return null
+    val max = parseDayKey(maxDay) ?: return null
+    if (max.isBefore(min)) return null
+    return TimelineRange(
+        minDay = min,
+        maxDay = max,
+        spanDays = ChronoUnit.DAYS.between(min, max)
+    )
+}
+
+private fun parseDayKey(dayKey: String?): LocalDate? {
+    if (dayKey.isNullOrBlank()) return null
+    return runCatching { LocalDate.parse(dayKey, DateTimeFormatter.ISO_LOCAL_DATE) }.getOrNull()
+}
+
+private fun resolveDayFromRatio(range: TimelineRange, ratio: Float): LocalDate {
+    val safeRatio = ratio.coerceIn(0f, 1f)
+    if (range.spanDays <= 0L) return range.minDay
+    // 比例反向映射：顶部=最新日期，底部=最旧日期。
+    val offset = (range.spanDays.toDouble() * (1.0 - safeRatio.toDouble())).toLong()
+    return range.minDay.plusDays(offset.coerceIn(0L, range.spanDays))
+}
+
+private fun ratioForDay(range: TimelineRange, dayKey: String?): Float {
+    val day = parseDayKey(dayKey) ?: return 0f
+    if (range.spanDays <= 0L) return 0f
+    val clamped = when {
+        day.isBefore(range.minDay) -> range.minDay
+        day.isAfter(range.maxDay) -> range.maxDay
+        else -> day
+    }
+    val offset = ChronoUnit.DAYS.between(range.minDay, clamped).coerceAtLeast(0L)
+    // 被动跟随同样使用反向比例，保证顶部=新、底部=旧。
+    return (1f - (offset.toFloat() / range.spanDays.toFloat())).coerceIn(0f, 1f)
+}
+
+private fun resolveCurrentVisibleDayKey(
+    entries: List<WallEntry>,
+    gridState: LazyGridState
+): String? {
+    if (entries.isEmpty()) return null
+    // 先用当前可见区域内“最靠上”的照片项作为锚点，避免分页加载时索引推断抖动。
+    val visibleItems = gridState.layoutInfo.visibleItemsInfo
+        .sortedBy { it.index }
+    for (item in visibleItems) {
+        val safeIndex = item.index.coerceIn(0, entries.lastIndex)
+        val entry = entries[safeIndex]
+        if (entry is WallPhoto) {
+            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        }
+    }
+
+    val safeFirstIndex = gridState.firstVisibleItemIndex.coerceIn(0, entries.lastIndex)
+    // 兜底：从当前位置向上找，保持与置顶日期条一致的稳定方向。
+    for (index in safeFirstIndex downTo 0) {
+        val entry = entries[index]
+        if (entry is WallPhoto) {
+            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        }
+    }
+    // 最后再向下找，防止首屏全是分组头时拿不到日期。
+    for (index in safeFirstIndex..entries.lastIndex) {
+        val entry = entries[index]
+        if (entry is WallPhoto) {
+            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        }
+    }
+    return null
+}
+
+private fun buildScrubberBubbleLabel(dayKey: String): String {
+    val day = parseDayKey(dayKey) ?: return dayKey
+    return day.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
 }

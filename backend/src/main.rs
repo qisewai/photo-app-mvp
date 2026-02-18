@@ -81,6 +81,13 @@ struct ScanResponse {
 struct PhotoListQuery {
     page: Option<u32>,
     page_size: Option<u32>,
+    anchor_day: Option<String>,
+    anchor_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PhotoTimelineQuery {
+    mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,6 +112,20 @@ struct PhotoListResponse {
     page: u32,
     page_size: u32,
     items: Vec<PhotoItem>,
+}
+
+#[derive(Serialize)]
+struct PhotoTimelineDayItem {
+    day: String,  // 日期（yyyy-MM-dd）
+    count: usize, // 当天照片数
+}
+
+#[derive(Serialize)]
+struct PhotoTimelineResponse {
+    min_day: Option<String>,         // 最早日期（yyyy-MM-dd）
+    max_day: Option<String>,         // 最晚日期（yyyy-MM-dd）
+    days: Vec<PhotoTimelineDayItem>, // 有照片的日期桶
+    total_photos: usize,             // 照片总数
 }
 
 #[derive(Serialize)]
@@ -516,6 +537,7 @@ async fn main() -> anyhow::Result<()> {
             post(admin_stop_scan_job),
         )
         .route("/api/v1/admin/photos", get(admin_list_photos))
+        .route("/api/v1/admin/photos-timeline", get(admin_photos_timeline))
         .route("/api/v1/admin/photos-map", get(admin_list_map_photos))
         .route("/api/v1/admin/albums/roots", get(admin_list_album_roots))
         .route("/api/v1/admin/albums/folder", get(admin_get_album_folder))
@@ -1097,6 +1119,74 @@ async fn admin_list_photos(
     Ok(Json(result))
 }
 
+async fn admin_photos_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PhotoTimelineQuery>,
+) -> Result<Json<PhotoTimelineResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let mode = query.mode.unwrap_or_else(|| "day".to_string());
+    if mode != "day" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "暂不支持该时间轴粒度，仅支持 day".to_string(),
+        ));
+    }
+
+    let db_path = state.db_path.clone();
+    let user_id = session.user_id;
+    let response = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT strftime('%Y-%m-%d', modified_ts, 'unixepoch', 'localtime') AS day,
+                    COUNT(1) AS photo_count
+             FROM photos
+             WHERE user_id = ?1
+             GROUP BY day
+             ORDER BY day ASC",
+        )?;
+
+        let rows = stmt.query_map(params![user_id], |row| {
+            let day: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok(PhotoTimelineDayItem {
+                day,
+                count: count.max(0) as usize,
+            })
+        })?;
+
+        let mut days = Vec::new();
+        let mut total_photos = 0usize;
+        for row in rows {
+            let item = row?;
+            total_photos += item.count;
+            days.push(item);
+        }
+
+        Ok::<PhotoTimelineResponse, anyhow::Error>(PhotoTimelineResponse {
+            min_day: days.first().map(|item| item.day.clone()),
+            max_day: days.last().map(|item| item.day.clone()),
+            days,
+            total_photos,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询时间轴任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询时间轴失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(response))
+}
+
 async fn admin_list_map_photos(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1301,15 +1391,18 @@ async fn admin_get_album_folder(
              ORDER BY modified_ts DESC, id DESC",
         )?;
 
-        let rows = stmt.query_map(params![user_id, root_id, current_abs_text, like_prefix], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?;
+        let rows = stmt.query_map(
+            params![user_id, root_id, current_abs_text, like_prefix],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
 
         #[derive(Clone)]
         struct FolderAcc {
@@ -1333,9 +1426,7 @@ async fn admin_get_album_folder(
             let components = rel_to_current
                 .components()
                 .filter_map(|component| match component {
-                    std::path::Component::Normal(seg) => {
-                        Some(seg.to_string_lossy().to_string())
-                    }
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -1358,13 +1449,15 @@ async fn admin_get_album_folder(
                 } else {
                     format!("{folder_text}/{child_name}")
                 };
-                let entry = child_map.entry(child_relative_path.clone()).or_insert(FolderAcc {
-                    name: child_name,
-                    relative_path: child_relative_path,
-                    photo_count: 0,
-                    latest_modified_ts: i64::MIN,
-                    cover_path: None,
-                });
+                let entry = child_map
+                    .entry(child_relative_path.clone())
+                    .or_insert(FolderAcc {
+                        name: child_name,
+                        relative_path: child_relative_path,
+                        photo_count: 0,
+                        latest_modified_ts: i64::MIN,
+                        cover_path: None,
+                    });
                 entry.photo_count += 1;
                 if modified_ts >= entry.latest_modified_ts {
                     entry.latest_modified_ts = modified_ts;
@@ -1446,7 +1539,10 @@ async fn admin_get_album_folder(
         if msg.contains("根目录不存在或未启用") {
             (StatusCode::NOT_FOUND, msg)
         } else {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("读取相册目录失败: {msg}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取相册目录失败: {msg}"),
+            )
         }
     })?;
 
@@ -2222,10 +2318,79 @@ async fn list_photos_core(
     let page = query.page.unwrap_or(1).max(1);
     let page_size = query.page_size.unwrap_or(30).clamp(1, 200);
     let offset = ((page - 1) * page_size) as i64;
+    let anchor_day = query
+        .anchor_day
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let anchor_mode = query
+        .anchor_mode
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    if let Some(mode) = anchor_mode.as_deref() {
+        if mode != "day" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "anchor_mode 仅支持 day".to_string(),
+            ));
+        }
+    }
+    if let Some(day) = anchor_day.as_deref() {
+        if !is_valid_day_literal(day) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "anchor_day 格式无效，应为 yyyy-MM-dd".to_string(),
+            ));
+        }
+    }
 
     let db_path = state.db_path.clone();
     let items = tokio::task::spawn_blocking(move || {
         let conn = open_db(&db_path)?;
+        let mut effective_offset = offset;
+        if let Some(anchor_day_value) = anchor_day.as_deref() {
+            // 按“目标日期及之前最近一天”定位锚点，避免无照片日期跳转为空。
+            let anchor_row = conn
+                .query_row(
+                    "SELECT id, modified_ts
+                     FROM photos
+                     WHERE user_id = ?1
+                       AND strftime('%Y-%m-%d', modified_ts, 'unixepoch', 'localtime') <= ?2
+                     ORDER BY modified_ts DESC, id DESC
+                     LIMIT 1",
+                    params![user_id, anchor_day_value],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?;
+
+            let fallback_anchor_row = if anchor_row.is_none() {
+                conn.query_row(
+                    "SELECT id, modified_ts
+                     FROM photos
+                     WHERE user_id = ?1
+                     ORDER BY modified_ts ASC, id ASC
+                     LIMIT 1",
+                    params![user_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            } else {
+                None
+            };
+
+            if let Some((anchor_id, anchor_ts)) = anchor_row.or(fallback_anchor_row) {
+                let anchor_offset: i64 = conn.query_row(
+                    "SELECT COUNT(1)
+                     FROM photos
+                     WHERE user_id = ?1
+                       AND (modified_ts > ?2 OR (modified_ts = ?2 AND id > ?3))",
+                    params![user_id, anchor_ts, anchor_id],
+                    |row| row.get(0),
+                )?;
+                effective_offset = anchor_offset + offset;
+            }
+        }
+
         let mut stmt = conn.prepare(
             "SELECT id, file_name, file_size, modified_ts, path
              FROM photos
@@ -2234,15 +2399,18 @@ async fn list_photos_core(
              LIMIT ?2 OFFSET ?3",
         )?;
 
-        let rows = stmt.query_map(params![user_id, page_size as i64, offset], |row| {
-            Ok(PhotoItem {
-                id: row.get(0)?,
-                file_name: row.get(1)?,
-                file_size: row.get(2)?,
-                modified_ts: row.get(3)?,
-                path: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![user_id, page_size as i64, effective_offset],
+            |row| {
+                Ok(PhotoItem {
+                    id: row.get(0)?,
+                    file_name: row.get(1)?,
+                    file_size: row.get(2)?,
+                    modified_ts: row.get(3)?,
+                    path: row.get(4)?,
+                })
+            },
+        )?;
 
         let mut out = Vec::new();
         for item in rows {
@@ -2269,6 +2437,48 @@ async fn list_photos_core(
         page_size,
         items,
     })
+}
+
+fn is_valid_day_literal(input: &str) -> bool {
+    if input.len() != 10 {
+        return false;
+    }
+    let bytes = input.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(idx, ch)| idx == 4 || idx == 7 || ch.is_ascii_digit())
+    {
+        return false;
+    }
+
+    let year = input[0..4].parse::<i32>().ok().unwrap_or(0);
+    let month = input[5..7].parse::<u32>().ok().unwrap_or(0);
+    let day = input[8..10].parse::<u32>().ok().unwrap_or(0);
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+
+    let day_limit = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    day <= day_limit
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 async fn read_raw_photo(
@@ -2744,12 +2954,8 @@ fn normalize_album_relative_folder(raw: Option<&str>) -> Result<PathBuf, (Status
         return Ok(PathBuf::new());
     }
 
-    sanitize_relative_path(trimmed).map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("folder 参数非法: {error}"),
-        )
-    })
+    sanitize_relative_path(trimmed)
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("folder 参数非法: {error}")))
 }
 
 fn pathbuf_to_relative_text(path: &Path) -> String {
