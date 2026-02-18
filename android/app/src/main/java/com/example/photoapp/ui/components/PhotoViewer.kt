@@ -56,6 +56,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,8 +66,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.UnifiedPhotoItem
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
@@ -74,6 +78,7 @@ import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 沉浸式照片查看器 - 全屏体验
@@ -84,14 +89,17 @@ fun ImmersivePhotoViewer(
     photos: List<UnifiedPhotoItem>,
     startIndex: Int,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    adminToken: String? = null
 ) {
+    val context = LocalContext.current
     val pagerState = rememberPagerState(
         initialPage = startIndex,
         pageCount = { photos.size }
     )
     val scope = rememberCoroutineScope()
-    var controlsVisible by remember { mutableStateOf(true) }
+    // 详情页默认隐藏上下工具栏，点击屏幕再显示。
+    var controlsVisible by remember { mutableStateOf(false) }
     var pagerScrollEnabled by remember { mutableStateOf(true) }
 
     // 背景透明度 (下滑关闭时渐变)
@@ -100,10 +108,13 @@ fun ImmersivePhotoViewer(
     // 进入/退出过渡动画
     val enterScale = remember { Animatable(0.85f) }
     val enterAlpha = remember { Animatable(0f) }
+    // 入场时缩略图放大过渡进度：0 -> 1
+    val thumbRevealProgress = remember { Animatable(0f) }
 
     LaunchedEffect(Unit) {
         launch { enterScale.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
         launch { enterAlpha.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
+        launch { thumbRevealProgress.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
     }
 
     // 带退出动画的 dismiss
@@ -118,7 +129,6 @@ fun ImmersivePhotoViewer(
 
     // 监听页面变化重置控制栏显示
     LaunchedEffect(pagerState.currentPage) {
-        controlsVisible = true
         pagerScrollEnabled = true
     }
 
@@ -143,7 +153,11 @@ fun ImmersivePhotoViewer(
             // 图片分页器
             HorizontalPager(
                 state = pagerState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        alpha = thumbRevealProgress.value
+                    },
                 userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
             ) { page ->
@@ -160,7 +174,28 @@ fun ImmersivePhotoViewer(
                     },
                     onDismissDragEnd = {
                         backgroundAlpha = 1f
-                    }
+                    },
+                    adminToken = adminToken
+                )
+            }
+
+            val launchPhoto = photos.getOrNull(startIndex)
+            if (launchPhoto != null && thumbRevealProgress.value < 0.999f) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(buildViewerImageModel(launchPhoto, adminToken))
+                        .allowHardware(false)
+                        .crossfade(false)
+                        .build(),
+                    contentDescription = launchPhoto.fileName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = lerpFloat(0.34f, 1f, thumbRevealProgress.value)
+                            scaleY = lerpFloat(0.34f, 1f, thumbRevealProgress.value)
+                            alpha = 1f - thumbRevealProgress.value
+                        }
                 )
             }
 
@@ -239,13 +274,17 @@ private fun ZoomableImageUnified(
     onDismiss: () -> Unit,
     onDismissDrag: (progress: Float) -> Unit,
     onDismissDragEnd: () -> Unit,
+    adminToken: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
     // ===== 状态定义 =====
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    // 原始图片尺寸（用于精准计算 Fit 后可拖拽边界）
+    var sourceImageSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 使用 Animatable 实现流畅动画
     val scaleAnim = remember { Animatable(1f) }
@@ -265,6 +304,9 @@ private fun ZoomableImageUnified(
     val offsetX = offsetXAnim.value
     val offsetY = offsetYAnim.value
     val isZoomed = scale > 1.02f
+    // 缩放比例提示：缩放时短暂显示，然后自动隐藏。
+    var showScaleIndicator by remember { mutableStateOf(false) }
+    var hideScaleIndicatorJob by remember { mutableStateOf<Job?>(null) }
 
     // dismiss 阈值 (150dp)
     val dismissThresholdPx = with(density) { 150.dp.toPx() }
@@ -274,13 +316,51 @@ private fun ZoomableImageUnified(
         onZoomStateChanged(isZoomed)
     }
 
+    // 仅在缩放倍率变化时短暂显示提示，避免常驻遮挡。
+    LaunchedEffect(scale) {
+        if (scale <= 1.02f) {
+            hideScaleIndicatorJob?.cancel()
+            showScaleIndicator = false
+            return@LaunchedEffect
+        }
+        showScaleIndicator = true
+        hideScaleIndicatorJob?.cancel()
+        hideScaleIndicatorJob = scope.launch {
+            delay(800)
+            showScaleIndicator = false
+        }
+    }
+
     // ===== 工具函数 =====
+    fun calculateBaseContentSize(): Pair<Float, Float> {
+        val viewportW = viewportSize.width.toFloat()
+        val viewportH = viewportSize.height.toFloat()
+        if (viewportW <= 0f || viewportH <= 0f) return 0f to 0f
+
+        val imageW = sourceImageSize.width.toFloat()
+        val imageH = sourceImageSize.height.toFloat()
+        if (imageW <= 0f || imageH <= 0f) {
+            // 图片未加载到真实尺寸前，使用视口兜底避免边界抖动。
+            return viewportW to viewportH
+        }
+
+        // ContentScale.Fit 的基础显示尺寸
+        val fitScale = min(viewportW / imageW, viewportH / imageH)
+        return imageW * fitScale to imageH * fitScale
+    }
+
     fun calculateMaxOffset(currentScale: Float): Pair<Float, Float> {
         if (viewportSize.width <= 0 || viewportSize.height <= 0 || currentScale <= 1f) {
             return 0f to 0f
         }
-        val maxX = (viewportSize.width * (currentScale - 1f)) / 2f
-        val maxY = (viewportSize.height * (currentScale - 1f)) / 2f
+        val viewportW = viewportSize.width.toFloat()
+        val viewportH = viewportSize.height.toFloat()
+        val (baseW, baseH) = calculateBaseContentSize()
+        val scaledW = baseW * currentScale
+        val scaledH = baseH * currentScale
+        // 只有图片尺寸超过视口后，才允许该方向平移。
+        val maxX = max(0f, (scaledW - viewportW) / 2f)
+        val maxY = max(0f, (scaledH - viewportH) / 2f)
         return maxX to maxY
     }
 
@@ -362,6 +442,19 @@ private fun ZoomableImageUnified(
                 gestureOffsetX = targetX
                 gestureOffsetY = targetY
             }
+        }
+    }
+
+    // 当图片真实尺寸就绪后，重新收敛偏移，避免边界突变造成可拖拽范围异常。
+    LaunchedEffect(sourceImageSize, viewportSize) {
+        val (maxX, maxY) = calculateMaxOffset(scaleAnim.value)
+        val targetX = offsetXAnim.value.coerceIn(-maxX, maxX)
+        val targetY = offsetYAnim.value.coerceIn(-maxY, maxY)
+        if (abs(targetX - offsetXAnim.value) > 0.5f || abs(targetY - offsetYAnim.value) > 0.5f) {
+            launch { offsetXAnim.snapTo(targetX) }
+            launch { offsetYAnim.snapTo(targetY) }
+            gestureOffsetX = targetX
+            gestureOffsetY = targetY
         }
     }
 
@@ -602,13 +695,20 @@ private fun ZoomableImageUnified(
             ),
         contentAlignment = Alignment.Center
     ) {
+        // 云端详情优先使用 viewer 预览（带 token），避免未授权与超大原图加载失败。
+        val modelData = buildViewerImageModel(photo, adminToken)
         AsyncImage(
-            model = if (!photo.localUri.isNullOrBlank()) {
-                photo.localUri
-            } else if (!photo.cloudPath.isNullOrBlank()) {
-                ApiConfig.buildRawPhotoUrl(photo.cloudPath)
-            } else {
-                null
+            model = ImageRequest.Builder(context)
+                .data(modelData)
+                .allowHardware(false)
+                .crossfade(true)
+                .build(),
+            onSuccess = { state ->
+                val drawable = state.result.drawable
+                sourceImageSize = IntSize(
+                    width = drawable.intrinsicWidth.coerceAtLeast(0),
+                    height = drawable.intrinsicHeight.coerceAtLeast(0)
+                )
             },
             contentDescription = photo.fileName,
             contentScale = ContentScale.Fit,
@@ -624,7 +724,7 @@ private fun ZoomableImageUnified(
 
         // 缩放比例指示器
         AnimatedVisibility(
-            visible = scale > 1.1f,
+            visible = showScaleIndicator && scale > 1.02f,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -643,6 +743,28 @@ private fun ZoomableImageUnified(
             }
         }
     }
+}
+
+private fun buildViewerImageModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
+    if (!photo.localUri.isNullOrBlank()) {
+        return photo.localUri
+    }
+    if (photo.cloudPath.isNullOrBlank()) {
+        return null
+    }
+    return if (adminToken.isNullOrBlank()) {
+        ApiConfig.buildRawPhotoUrl(photo.cloudPath)
+    } else {
+        ApiConfig.buildPreviewUrl(
+            path = photo.cloudPath,
+            size = "viewer",
+            token = adminToken
+        )
+    }
+}
+
+private fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
+    return start + (end - start) * fraction
 }
 
 // ===== 动画配置 =====

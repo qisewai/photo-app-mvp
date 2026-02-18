@@ -11,6 +11,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,12 +20,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -51,10 +55,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -62,8 +68,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,20 +95,25 @@ import com.example.photoapp.ui.components.ActionButton
 import com.example.photoapp.ui.components.EmptyState
 import com.example.photoapp.ui.components.ImmersivePhotoViewer
 import com.example.photoapp.ui.components.LoadingIndicator
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.temporal.WeekFields
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val GalleryBackground = Color(0xFF0B1118)
 private val SegmentedBackground = Color(0xCC151F2C)
 private val SegmentSelected = Color(0xFF2D3A4C)
 private val SegmentText = Color(0xFFD7DEE9)
 private val PullRefreshTriggerDistance = 36.dp
+private val GalleryLabelStartPadding = 10.dp
 
 /**
  * 主界面导航
@@ -181,6 +196,18 @@ fun ModernPhotoScreen(
     val wallEntries = remember(state.galleryPhotos, state.groupMode) {
         buildWallEntries(state.galleryPhotos, state.groupMode)
     }
+    val galleryPinnedDate by remember(wallEntries, state.groupMode, galleryGridState) {
+        derivedStateOf {
+            if (state.groupMode == GroupMode.NONE || wallEntries.isEmpty()) {
+                null
+            } else {
+                resolveCurrentGroupTitle(
+                    entries = wallEntries,
+                    firstVisibleIndex = galleryGridState.firstVisibleItemIndex
+                )
+            }
+        }
+    }
     val albumEntrySize = remember(state.albumChildren, state.albumPhotos, state.albumParentFolder) {
         val fixedHeaders = 2 // 根目录选择 + 面包屑
         val parentAction = if (state.albumParentFolder.isNullOrBlank()) 0 else 1
@@ -227,7 +254,8 @@ fun ModernPhotoScreen(
         topBar = {
             GalleryTopBar(
                 currentTab = bottomTab,
-                onOpenSettings = { bottomTab = BottomTab.Settings }
+                onOpenSettings = { bottomTab = BottomTab.Settings },
+                galleryPinnedDate = galleryPinnedDate
             )
         },
         bottomBar = {
@@ -322,7 +350,8 @@ fun ModernPhotoScreen(
         ImmersivePhotoViewer(
             photos = viewerPhotos,
             startIndex = startIndex,
-            onDismiss = { viewerPhotoId = null }
+            onDismiss = { viewerPhotoId = null },
+            adminToken = state.authToken
         )
     }
 }
@@ -344,7 +373,8 @@ private fun StartupLoadingScreen() {
 @Composable
 private fun GalleryTopBar(
     currentTab: BottomTab,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    galleryPinnedDate: String?
 ) {
     val title = when (currentTab) {
         BottomTab.Gallery -> "图库"
@@ -353,25 +383,46 @@ private fun GalleryTopBar(
         BottomTab.Settings -> "设置"
     }
 
-    TopAppBar(
-        title = {
-            Text(
-                text = title,
-                fontWeight = FontWeight.SemiBold
-            )
-        },
-        actions = {
-            if (currentTab == BottomTab.Gallery) {
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "设置")
+    Column {
+        TopAppBar(
+            title = {
+                Text(
+                    text = title,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            actions = {
+                if (currentTab == BottomTab.Gallery) {
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(Icons.Default.Settings, contentDescription = "设置")
+                    }
                 }
-            }
-        },
-        colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            scrolledContainerColor = MaterialTheme.colorScheme.surface
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = MaterialTheme.colorScheme.surface,
+                scrolledContainerColor = MaterialTheme.colorScheme.surface
+            )
         )
-    )
+        if (currentTab == BottomTab.Gallery && !galleryPinnedDate.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Text(
+                    text = galleryPinnedDate,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(
+                        start = GalleryLabelStartPadding,
+                        end = 16.dp,
+                        top = 8.dp,
+                        bottom = 8.dp
+                    )
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -428,6 +479,40 @@ private fun GalleryTabContent(
     }
 
     val swipeState = rememberSwipeRefreshState(isRefreshing = state.pullRefreshing)
+    val scope = rememberCoroutineScope()
+    var quickJumpJob by remember { mutableStateOf<Job?>(null) }
+    var hideScrubberJob by remember { mutableStateOf<Job?>(null) }
+    var showQuickScrubber by remember { mutableStateOf(false) }
+    var scrubberDragging by remember { mutableStateOf(false) }
+    val groupAnchors = remember(entries, state.groupMode) {
+        if (state.groupMode == GroupMode.NONE) {
+            emptyList()
+        } else {
+            buildGroupAnchors(entries)
+        }
+    }
+    val currentAnchorIndex by remember(groupAnchors, gridState.firstVisibleItemIndex) {
+        derivedStateOf {
+            resolveCurrentGroupAnchorIndex(
+                anchors = groupAnchors,
+                firstVisibleIndex = gridState.firstVisibleItemIndex
+            )
+        }
+    }
+
+    fun showScrubberTemporarily() {
+        if (groupAnchors.size <= 1) return
+        showQuickScrubber = true
+        hideScrubberJob?.cancel()
+        if (!scrubberDragging) {
+            hideScrubberJob = scope.launch {
+                delay(1500)
+                if (!scrubberDragging) {
+                    showQuickScrubber = false
+                }
+            }
+        }
+    }
 
     SwipeRefresh(
         modifier = Modifier
@@ -451,6 +536,14 @@ private fun GalleryTabContent(
             modifier = Modifier
                 .fillMaxSize()
                 .background(GalleryBackground)
+                .pointerInput(groupAnchors.size) {
+                    if (groupAnchors.size <= 1) return@pointerInput
+                    detectTapGestures(
+                        onTap = {
+                            showScrubberTemporarily()
+                        }
+                    )
+                }
         ) {
             // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
             Crossfade(
@@ -503,6 +596,35 @@ private fun GalleryTabContent(
                     // 内容区已含 bottomBar 内边距，这里仅保留小间距让分组条更贴近 tab。
                     .padding(bottom = 10.dp)
             )
+
+            if (groupAnchors.size > 1 && showQuickScrubber) {
+                DateQuickScrubber(
+                    anchors = groupAnchors,
+                    currentIndex = currentAnchorIndex,
+                    onSelectIndex = { targetIndex ->
+                        val targetEntryIndex = groupAnchors
+                            .getOrNull(targetIndex)
+                            ?.entryIndex
+                            ?: return@DateQuickScrubber
+                        quickJumpJob?.cancel()
+                        quickJumpJob = scope.launch {
+                            gridState.scrollToItem(targetEntryIndex)
+                        }
+                    },
+                    onInteract = {
+                        showScrubberTemporarily()
+                    },
+                    onDraggingChange = { dragging ->
+                        scrubberDragging = dragging
+                        if (!dragging) {
+                            showScrubberTemporarily()
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(end = 2.dp, top = 10.dp, bottom = 120.dp)
+                )
+            }
 
             AnimatedVisibility(
                 visible = state.message.isNotEmpty(),
@@ -965,8 +1087,129 @@ private fun GroupHeaderText(title: String) {
         color = Color.White,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 6.dp, top = 10.dp, bottom = 6.dp)
+        modifier = Modifier.padding(
+            start = GalleryLabelStartPadding - 4.dp,
+            top = 10.dp,
+            bottom = 6.dp
+        )
     )
+}
+
+@Composable
+private fun DateQuickScrubber(
+    anchors: List<GroupAnchor>,
+    currentIndex: Int,
+    onSelectIndex: (Int) -> Unit,
+    onInteract: () -> Unit,
+    onDraggingChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (anchors.isEmpty()) return
+
+    val density = LocalDensity.current
+    val safeCurrentIndex = currentIndex.coerceIn(0, anchors.lastIndex)
+    var railHeightPx by remember { mutableStateOf(1f) }
+    var dragging by remember { mutableStateOf(false) }
+    var previewIndex by remember { mutableStateOf(safeCurrentIndex) }
+
+    LaunchedEffect(safeCurrentIndex, dragging) {
+        if (!dragging) {
+            previewIndex = safeCurrentIndex
+        }
+    }
+
+    fun indexFromY(y: Float): Int {
+        if (anchors.size <= 1) return 0
+        val ratio = (y / railHeightPx).coerceIn(0f, 1f)
+        return (ratio * anchors.lastIndex).roundToInt().coerceIn(0, anchors.lastIndex)
+    }
+
+    fun selectByY(y: Float) {
+        onInteract()
+        val index = indexFromY(y)
+        if (index != previewIndex) {
+            previewIndex = index
+            onSelectIndex(index)
+        }
+    }
+
+    val activeIndex = if (dragging) previewIndex else safeCurrentIndex
+    val thumbSize = 14.dp
+    val thumbSizePx = with(density) { thumbSize.toPx() }
+    val thumbTravelPx = (railHeightPx - thumbSizePx).coerceAtLeast(0f)
+    val thumbProgress = if (anchors.size <= 1) 0f else activeIndex.toFloat() / anchors.lastIndex
+    val thumbTranslationY = thumbTravelPx * thumbProgress
+
+    Row(
+        modifier = modifier
+            .width(92.dp)
+            .fillMaxHeight(),
+        horizontalArrangement = Arrangement.End,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AnimatedVisibility(visible = dragging, enter = fadeIn(), exit = fadeOut()) {
+            Surface(
+                color = Color(0xF0222D3A),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = anchors[activeIndex].title,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.size(6.dp))
+        Box(
+            modifier = Modifier
+                // 仅保留滑块命中区域，不渲染轨道线。
+                .width(24.dp)
+                .fillMaxHeight()
+                .onSizeChanged { size ->
+                    railHeightPx = size.height.toFloat().coerceAtLeast(1f)
+                }
+                .pointerInput(anchors) {
+                    detectTapGestures { offset ->
+                        selectByY(offset.y)
+                    }
+                }
+                .pointerInput(anchors) {
+                    detectDragGestures(
+                        onDragStart = { startOffset ->
+                            dragging = true
+                            onDraggingChange(true)
+                            selectByY(startOffset.y)
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            selectByY(change.position.y)
+                        },
+                        onDragEnd = {
+                            dragging = false
+                            onDraggingChange(false)
+                        },
+                        onDragCancel = {
+                            dragging = false
+                            onDraggingChange(false)
+                        }
+                    )
+                }
+        ) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .size(14.dp)
+                    .graphicsLayer {
+                        translationY = thumbTranslationY
+                    },
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFFD7DEE9)
+            ) {}
+        }
+    }
 }
 
 @Composable
@@ -1169,6 +1412,11 @@ private data class WallHeader(
     override val key: String
 ) : WallEntry
 
+private data class GroupAnchor(
+    val entryIndex: Int,
+    val title: String
+)
+
 private data class WallPhoto(
     val photo: UnifiedPhotoItem,
     override val key: String
@@ -1233,4 +1481,48 @@ private fun groupTitle(key: String, mode: GroupMode): String {
         GroupMode.YEAR -> "$key 年"
         GroupMode.NONE -> "全部照片"
     }
+}
+
+private fun buildGroupAnchors(entries: List<WallEntry>): List<GroupAnchor> {
+    if (entries.isEmpty()) return emptyList()
+    val out = mutableListOf<GroupAnchor>()
+    entries.forEachIndexed { index, entry ->
+        if (entry is WallHeader) {
+            out += GroupAnchor(
+                entryIndex = index,
+                title = entry.title
+            )
+        }
+    }
+    return out
+}
+
+private fun resolveCurrentGroupAnchorIndex(
+    anchors: List<GroupAnchor>,
+    firstVisibleIndex: Int
+): Int {
+    if (anchors.isEmpty()) return 0
+    val safeIndex = firstVisibleIndex.coerceAtLeast(0)
+    var result = 0
+    anchors.forEachIndexed { index, anchor ->
+        if (anchor.entryIndex <= safeIndex) {
+            result = index
+        }
+    }
+    return result
+}
+
+private fun resolveCurrentGroupTitle(
+    entries: List<WallEntry>,
+    firstVisibleIndex: Int
+): String? {
+    if (entries.isEmpty()) return null
+    val safeIndex = firstVisibleIndex.coerceIn(0, entries.lastIndex)
+    for (index in safeIndex downTo 0) {
+        val entry = entries[index]
+        if (entry is WallHeader) {
+            return entry.title
+        }
+    }
+    return null
 }
