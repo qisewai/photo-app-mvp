@@ -21,6 +21,13 @@ backend/target/
 backend/preview_cache/
 backend/*.db
 backend/web_dist/
+backend/backup_uploads/
+
+# ---- Runtime / Release artifacts ----
+dist/
+*.tar
+*.tar.gz
+*.tar.xz
 
 # ---- Android / Gradle ----
 android/.gradle/
