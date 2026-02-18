@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,17 +24,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -74,6 +74,9 @@ import com.google.accompanist.swiperefresh.SwipeRefresh
 import com.google.accompanist.swiperefresh.SwipeRefreshIndicator
 import com.google.accompanist.swiperefresh.rememberSwipeRefreshState
 import com.example.photoapp.data.api.ApiConfig
+import com.example.photoapp.data.model.AlbumBreadcrumbItem
+import com.example.photoapp.data.model.AlbumChildFolderItem
+import com.example.photoapp.data.model.AlbumRootItem
 import com.example.photoapp.data.model.SyncStatus
 import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
@@ -151,7 +154,7 @@ fun PhotoApp(
 private enum class BottomTab {
     Gallery,
     Search,
-    Favorites,
+    Albums,
     Settings
 }
 
@@ -167,24 +170,54 @@ fun ModernPhotoScreen(
     val state = viewModel.uiState
     if (!state.isLoggedIn) return
 
-    val gridState = rememberLazyGridState()
+    val galleryGridState = rememberLazyGridState()
+    val albumGridState = rememberLazyGridState()
+    // 当前大图查看器选中的照片 UID。
     var viewerPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
+    // 大图来源：`false` 表示图库，`true` 表示相册目录。
+    var viewerFromAlbum by rememberSaveable { mutableStateOf(false) }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
     val wallEntries = remember(state.galleryPhotos, state.groupMode) {
         buildWallEntries(state.galleryPhotos, state.groupMode)
     }
+    val albumEntrySize = remember(state.albumChildren, state.albumPhotos, state.albumParentFolder) {
+        val fixedHeaders = 2 // 根目录选择 + 面包屑
+        val parentAction = if (state.albumParentFolder.isNullOrBlank()) 0 else 1
+        val sectionHeaders =
+            (if (state.albumChildren.isEmpty()) 0 else 1) + (if (state.albumPhotos.isEmpty()) 0 else 1)
+        fixedHeaders + parentAction + sectionHeaders + state.albumChildren.size + state.albumPhotos.size
+    }
 
-    // 切到非图库 tab 时关闭大图查看器，避免返回层级混乱。
+    // 切到非图片列表 tab 时关闭大图查看器，避免返回层级混乱。
     LaunchedEffect(bottomTab) {
-        if (bottomTab != BottomTab.Gallery) {
+        if (bottomTab != BottomTab.Gallery && bottomTab != BottomTab.Albums) {
             viewerPhotoId = null
+        }
+    }
+
+    // 进入“相册”tab 时确保根目录与默认目录数据可用。
+    LaunchedEffect(
+        bottomTab,
+        state.isLoggedIn,
+        state.albumRoots,
+        state.selectedAlbumRootId,
+        state.albumLoading
+    ) {
+        if (bottomTab != BottomTab.Albums || !state.isLoggedIn) return@LaunchedEffect
+        if (state.albumRoots.isEmpty() && !state.albumLoading) {
+            viewModel.loadAlbumRoots(forceRefresh = true)
+        } else if (state.selectedAlbumRootId == null && state.albumRoots.isNotEmpty() && !state.albumLoading) {
+            viewModel.openAlbumRoot(state.albumRoots.first().id)
         }
     }
 
     BackHandler {
         when {
             viewerPhotoId != null -> viewerPhotoId = null
+            bottomTab == BottomTab.Albums && state.albumCurrentFolder.isNotBlank() -> {
+                viewModel.openAlbumParentFolder()
+            }
             bottomTab != BottomTab.Gallery -> bottomTab = BottomTab.Gallery
             else -> onBack()
         }
@@ -207,7 +240,7 @@ fun ModernPhotoScreen(
         when (bottomTab) {
             BottomTab.Gallery -> {
                 InfinitePagingEffect(
-                    gridState = gridState,
+                    gridState = galleryGridState,
                     entrySize = wallEntries.size,
                     loading = state.loading,
                     loadingMore = state.loadingMore,
@@ -218,9 +251,12 @@ fun ModernPhotoScreen(
                 GalleryTabContent(
                     state = state,
                     entries = wallEntries,
-                    gridState = gridState,
+                    gridState = galleryGridState,
                     paddingValues = paddingValues,
-                    onPhotoClick = { photoUid -> viewerPhotoId = photoUid },
+                    onPhotoClick = { photoUid ->
+                        viewerFromAlbum = false
+                        viewerPhotoId = photoUid
+                    },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) }
@@ -236,12 +272,29 @@ fun ModernPhotoScreen(
                 )
             }
 
-            BottomTab.Favorites -> {
-                FeaturePlaceholder(
-                    text = "收藏功能开发中",
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(paddingValues)
+            BottomTab.Albums -> {
+                InfinitePagingEffect(
+                    gridState = albumGridState,
+                    entrySize = albumEntrySize,
+                    loading = state.albumLoading,
+                    loadingMore = state.albumLoadingMore,
+                    hasMore = state.albumHasMore,
+                    onLoadMore = { viewModel.loadMoreAlbumPhotos() }
+                )
+
+                AlbumTabContent(
+                    state = state,
+                    gridState = albumGridState,
+                    paddingValues = paddingValues,
+                    onSelectRoot = { rootId -> viewModel.openAlbumRoot(rootId) },
+                    onOpenFolder = { folder -> viewModel.openAlbumFolder(folder) },
+                    onOpenParentFolder = { viewModel.openAlbumParentFolder() },
+                    onPhotoClick = { photoUid ->
+                        viewerFromAlbum = true
+                        viewerPhotoId = photoUid
+                    },
+                    onPullRefresh = { viewModel.refreshAlbumFolder() },
+                    onReloadRoots = { viewModel.loadAlbumRoots(forceRefresh = true) }
                 )
             }
 
@@ -259,13 +312,17 @@ fun ModernPhotoScreen(
         }
     }
 
-    if (viewerPhotoId != null && bottomTab == BottomTab.Gallery) {
-        val startIndex = state.galleryPhotos.indexOfFirst { it.uid == viewerPhotoId }.coerceAtLeast(0)
+    val viewerPhotos = if (viewerFromAlbum) state.albumPhotos else state.galleryPhotos
+    if (
+        viewerPhotoId != null &&
+        viewerPhotos.isNotEmpty() &&
+        (bottomTab == BottomTab.Gallery || bottomTab == BottomTab.Albums)
+    ) {
+        val startIndex = viewerPhotos.indexOfFirst { it.uid == viewerPhotoId }.coerceAtLeast(0)
         ImmersivePhotoViewer(
-            photos = state.galleryPhotos,
+            photos = viewerPhotos,
             startIndex = startIndex,
-            onDismiss = { viewerPhotoId = null },
-            adminToken = state.authToken
+            onDismiss = { viewerPhotoId = null }
         )
     }
 }
@@ -292,7 +349,7 @@ private fun GalleryTopBar(
     val title = when (currentTab) {
         BottomTab.Gallery -> "图库"
         BottomTab.Search -> "搜索"
-        BottomTab.Favorites -> "收藏"
+        BottomTab.Albums -> "相册"
         BottomTab.Settings -> "设置"
     }
 
@@ -338,10 +395,10 @@ private fun GalleryBottomNav(
             label = { Text("搜索") }
         )
         NavigationBarItem(
-            selected = selectedTab == BottomTab.Favorites,
-            onClick = { onSelect(BottomTab.Favorites) },
-            icon = { Icon(Icons.Default.Favorite, contentDescription = "收藏") },
-            label = { Text("收藏") }
+            selected = selectedTab == BottomTab.Albums,
+            onClick = { onSelect(BottomTab.Albums) },
+            icon = { Icon(Icons.Default.Folder, contentDescription = "相册") },
+            label = { Text("相册") }
         )
         NavigationBarItem(
             selected = selectedTab == BottomTab.Settings,
@@ -466,6 +523,366 @@ private fun GalleryTabContent(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun AlbumTabContent(
+    state: com.example.photoapp.ui.PhotoUiState,
+    gridState: LazyGridState,
+    paddingValues: PaddingValues,
+    onSelectRoot: (Long) -> Unit,
+    onOpenFolder: (String) -> Unit,
+    onOpenParentFolder: () -> Unit,
+    onPhotoClick: (String) -> Unit,
+    onPullRefresh: () -> Unit,
+    onReloadRoots: () -> Unit
+) {
+    val swipeState = rememberSwipeRefreshState(isRefreshing = state.albumLoading)
+    val hasRoots = state.albumRoots.isNotEmpty()
+    val hasSelectedRoot = state.selectedAlbumRootId != null
+
+    SwipeRefresh(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(paddingValues),
+        state = swipeState,
+        onRefresh = {
+            if (hasSelectedRoot) onPullRefresh() else onReloadRoots()
+        },
+        refreshTriggerDistance = PullRefreshTriggerDistance,
+        indicator = { indicatorState, _ ->
+            SwipeRefreshIndicator(
+                state = indicatorState,
+                refreshTriggerDistance = PullRefreshTriggerDistance,
+                scale = false,
+                backgroundColor = Color(0xFF1E2A3A),
+                contentColor = Color(0xFF9EE5B0)
+            )
+        }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(GalleryBackground)
+        ) {
+            when {
+                !hasRoots && !state.albumLoading -> {
+                    EmptyState(
+                        title = "暂无可浏览目录",
+                        subtitle = "请先在设置里添加扫描目录并执行扫描",
+                        modifier = Modifier.fillMaxSize(),
+                        action = {
+                            ActionButton(
+                                text = "刷新目录",
+                                onClick = onReloadRoots
+                            )
+                        }
+                    )
+                }
+
+                hasRoots && !hasSelectedRoot && state.albumLoading -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        LoadingIndicator(visible = true)
+                    }
+                }
+
+                else -> {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        item(
+                            key = "album-roots",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            AlbumRootSelector(
+                                roots = state.albumRoots,
+                                selectedRootId = state.selectedAlbumRootId,
+                                onSelectRoot = onSelectRoot
+                            )
+                        }
+
+                        item(
+                            key = "album-breadcrumbs",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            AlbumBreadcrumbBar(
+                                breadcrumbs = state.albumBreadcrumbs,
+                                onOpenFolder = onOpenFolder
+                            )
+                        }
+
+                        if (!state.albumParentFolder.isNullOrBlank()) {
+                            item(
+                                key = "album-parent-action",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .clickable(onClick = onOpenParentFolder),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFF172130)
+                                ) {
+                                    Text(
+                                        text = "返回上级目录",
+                                        color = Color(0xFFD7DEE9),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (state.albumChildren.isNotEmpty()) {
+                            item(
+                                key = "album-folder-title",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                GroupHeaderText(title = "文件夹")
+                            }
+                            state.albumChildren.forEach { folder ->
+                                item(key = "album-folder-${folder.relativePath}") {
+                                    AlbumFolderCell(
+                                        folder = folder,
+                                        adminToken = state.authToken,
+                                        onClick = { onOpenFolder(folder.relativePath) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (state.albumPhotos.isNotEmpty()) {
+                            item(
+                                key = "album-photo-title",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                GroupHeaderText(title = "照片")
+                            }
+                            state.albumPhotos.forEach { photo ->
+                                item(key = "album-photo-${photo.uid}") {
+                                    GalleryPhotoCell(
+                                        photo = photo,
+                                        adminToken = state.authToken,
+                                        onClick = { onPhotoClick(photo.uid) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (
+                            !state.albumLoading &&
+                            state.albumChildren.isEmpty() &&
+                            state.albumPhotos.isEmpty()
+                        ) {
+                            item(
+                                key = "album-empty-folder",
+                                span = { GridItemSpan(maxLineSpan) }
+                            ) {
+                                Text(
+                                    text = "当前目录暂无内容",
+                                    color = Color(0xFF9AA6B4),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp)
+                                )
+                            }
+                        }
+
+                        item(
+                            key = "album-footer-loading",
+                            span = { GridItemSpan(maxLineSpan) }
+                        ) {
+                            FooterIndicator(
+                                loading = state.albumLoadingMore,
+                                hasMore = state.albumHasMore
+                            )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = state.message.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+            ) {
+                Surface(
+                    color = Color(0xCC202B38),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = state.message,
+                        color = SegmentText,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumRootSelector(
+    roots: List<AlbumRootItem>,
+    selectedRootId: Long?,
+    onSelectRoot: (Long) -> Unit
+) {
+    val scrollState = rememberScrollState()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        roots.forEach { root ->
+            val selected = root.id == selectedRootId
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (selected) Color(0xFF2D3A4C) else Color(0xFF172130),
+                modifier = Modifier.clickable { onSelectRoot(root.id) }
+            ) {
+                Text(
+                    text = root.rootPath,
+                    color = Color(0xFFD7DEE9),
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumBreadcrumbBar(
+    breadcrumbs: List<AlbumBreadcrumbItem>,
+    onOpenFolder: (String) -> Unit
+) {
+    val scrollState = rememberScrollState()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (breadcrumbs.isEmpty()) {
+            Text(
+                text = "根目录",
+                color = Color(0xFFD7DEE9),
+                style = MaterialTheme.typography.bodyMedium
+            )
+        } else {
+            breadcrumbs.forEachIndexed { index, crumb ->
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xFF111A24),
+                    modifier = Modifier.clickable { onOpenFolder(crumb.relativePath) }
+                ) {
+                    Text(
+                        text = crumb.name,
+                        color = Color(0xFFD7DEE9),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                if (index < breadcrumbs.lastIndex) {
+                    Text(
+                        text = "/",
+                        color = Color(0xFF8E9AA8),
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlbumFolderCell(
+    folder: AlbumChildFolderItem,
+    adminToken: String?,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    // 使用目录封面图预览 URL，没有封面时显示纯色占位。
+    val coverModel = folder.coverPath?.let { path ->
+        ApiConfig.buildPreviewUrl(
+            path = path,
+            size = "thumb",
+            token = adminToken
+        )
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(118.dp)
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(6.dp),
+        color = Color(0xFF111A24)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (coverModel != null) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(coverModel)
+                        .crossfade(180)
+                        .build(),
+                    contentDescription = folder.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = if (coverModel == null) 0.18f else 0.32f))
+            )
+            Icon(
+                imageVector = Icons.Default.Folder,
+                contentDescription = "文件夹",
+                tint = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = folder.name,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${folder.photoCount} 张",
+                    color = Color(0xCCFFFFFF),
+                    style = MaterialTheme.typography.labelSmall
+                )
             }
         }
     }
@@ -647,9 +1064,14 @@ private fun GroupModeSegment(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             SegmentButton(
-                text = "年",
-                selected = currentMode == GroupMode.YEAR,
-                onClick = { onModeChange(GroupMode.YEAR) }
+                text = "天",
+                selected = currentMode == GroupMode.DAY,
+                onClick = { onModeChange(GroupMode.DAY) }
+            )
+            SegmentButton(
+                text = "周",
+                selected = currentMode == GroupMode.WEEK,
+                onClick = { onModeChange(GroupMode.WEEK) }
             )
             SegmentButton(
                 text = "月",
@@ -657,14 +1079,9 @@ private fun GroupModeSegment(
                 onClick = { onModeChange(GroupMode.MONTH) }
             )
             SegmentButton(
-                text = "日",
-                selected = currentMode == GroupMode.DAY,
-                onClick = { onModeChange(GroupMode.DAY) }
-            )
-            SegmentButton(
-                text = "文件夹",
-                selected = currentMode == GroupMode.NONE,
-                onClick = { onModeChange(GroupMode.NONE) }
+                text = "年",
+                selected = currentMode == GroupMode.YEAR,
+                onClick = { onModeChange(GroupMode.YEAR) }
             )
         }
     }

@@ -133,6 +133,26 @@ interface PhotoApi {
     ): Response<PhotoListResponse>
 
     /**
+     * 列出相册根目录（仅启用目录）
+     */
+    @GET("api/v1/admin/albums/roots")
+    suspend fun albumRoots(
+        @Header("Authorization") auth: String
+    ): Response<List<AlbumRootItem>>
+
+    /**
+     * 按目录浏览相册
+     */
+    @GET("api/v1/admin/albums/folder")
+    suspend fun albumFolder(
+        @Header("Authorization") auth: String,
+        @Query("root_id") rootId: Long,
+        @Query("folder") folder: String? = null,
+        @Query("page") page: Int = 1,
+        @Query("page_size") pageSize: Int = 60
+    ): Response<AlbumFolderResponse>
+
+    /**
      * 获取地图照片点位
      */
     @GET("api/v1/admin/photos-map")

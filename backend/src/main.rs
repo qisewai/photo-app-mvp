@@ -83,7 +83,15 @@ struct PhotoListQuery {
     page_size: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Deserialize)]
+struct AlbumFolderQuery {
+    root_id: i64,
+    folder: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+#[derive(Serialize, Clone)]
 struct PhotoItem {
     id: i64,
     file_name: String,
@@ -97,6 +105,40 @@ struct PhotoListResponse {
     page: u32,
     page_size: u32,
     items: Vec<PhotoItem>,
+}
+
+#[derive(Serialize)]
+struct AlbumRootItem {
+    id: i64,
+    root_path: String,
+}
+
+#[derive(Serialize)]
+struct AlbumBreadcrumbItem {
+    name: String,
+    relative_path: String,
+}
+
+#[derive(Serialize)]
+struct AlbumChildFolderItem {
+    name: String,
+    relative_path: String,
+    photo_count: usize,
+    cover_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AlbumFolderResponse {
+    root_id: i64,
+    root_path: String,
+    folder: String,
+    parent_folder: Option<String>,
+    breadcrumbs: Vec<AlbumBreadcrumbItem>,
+    children: Vec<AlbumChildFolderItem>,
+    page: u32,
+    page_size: u32,
+    has_more: bool,
+    photos: Vec<PhotoItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,6 +517,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/api/v1/admin/photos", get(admin_list_photos))
         .route("/api/v1/admin/photos-map", get(admin_list_map_photos))
+        .route("/api/v1/admin/albums/roots", get(admin_list_album_roots))
+        .route("/api/v1/admin/albums/folder", get(admin_get_album_folder))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
         .route(
@@ -1159,6 +1203,254 @@ async fn admin_list_map_photos(
     })?;
 
     Ok(Json(result))
+}
+
+async fn admin_list_album_roots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AlbumRootItem>>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let db_path = state.db_path.clone();
+
+    let roots = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, root_path
+             FROM user_roots
+             WHERE user_id = ?1 AND enabled = 1
+             ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map(params![session.user_id], |row| {
+            Ok(AlbumRootItem {
+                id: row.get(0)?,
+                root_path: row.get(1)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok::<Vec<AlbumRootItem>, anyhow::Error>(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询相册根目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询相册根目录失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(roots))
+}
+
+async fn admin_get_album_folder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AlbumFolderQuery>,
+) -> Result<Json<AlbumFolderResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(60).clamp(1, 200);
+    let folder_rel_path = normalize_album_relative_folder(query.folder.as_deref())?;
+
+    let db_path = state.db_path.clone();
+    let user_id = session.user_id;
+    let root_id = query.root_id;
+
+    let response = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+
+        let root_path_text: Option<String> = conn
+            .query_row(
+                "SELECT root_path
+                 FROM user_roots
+                 WHERE id = ?1 AND user_id = ?2 AND enabled = 1",
+                params![root_id, user_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let root_path_text = root_path_text.ok_or_else(|| anyhow!("根目录不存在或未启用"))?;
+
+        let root_path = PathBuf::from(&root_path_text);
+        let folder_text = pathbuf_to_relative_text(&folder_rel_path);
+        let current_abs = if folder_rel_path.as_os_str().is_empty() {
+            root_path.clone()
+        } else {
+            root_path.join(&folder_rel_path)
+        };
+        let current_abs_text = current_abs.to_string_lossy().to_string();
+        let like_prefix = format!(
+            "{}/%",
+            escape_sqlite_like_pattern(current_abs_text.trim_end_matches('/'))
+        );
+
+        let mut stmt = conn.prepare(
+            "SELECT id, path, file_name, file_size, modified_ts
+             FROM photo_sources
+             WHERE user_id = ?1
+               AND root_id = ?2
+               AND (path = ?3 OR path LIKE ?4 ESCAPE '\\')
+             ORDER BY modified_ts DESC, id DESC",
+        )?;
+
+        let rows = stmt.query_map(params![user_id, root_id, current_abs_text, like_prefix], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        #[derive(Clone)]
+        struct FolderAcc {
+            name: String,
+            relative_path: String,
+            photo_count: usize,
+            latest_modified_ts: i64,
+            cover_path: Option<String>,
+        }
+
+        let mut child_map = HashMap::<String, FolderAcc>::new();
+        let mut direct_photos = Vec::<PhotoItem>::new();
+
+        for row in rows {
+            let (id, path, file_name, file_size, modified_ts) = row?;
+            let photo_path = PathBuf::from(&path);
+            let rel_to_current = match photo_path.strip_prefix(&current_abs) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let components = rel_to_current
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(seg) => {
+                        Some(seg.to_string_lossy().to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if components.is_empty() {
+                continue;
+            }
+
+            if components.len() == 1 {
+                direct_photos.push(PhotoItem {
+                    id,
+                    file_name,
+                    file_size,
+                    modified_ts,
+                    path,
+                });
+            } else {
+                let child_name = components[0].clone();
+                let child_relative_path = if folder_rel_path.as_os_str().is_empty() {
+                    child_name.clone()
+                } else {
+                    format!("{folder_text}/{child_name}")
+                };
+                let entry = child_map.entry(child_relative_path.clone()).or_insert(FolderAcc {
+                    name: child_name,
+                    relative_path: child_relative_path,
+                    photo_count: 0,
+                    latest_modified_ts: i64::MIN,
+                    cover_path: None,
+                });
+                entry.photo_count += 1;
+                if modified_ts >= entry.latest_modified_ts {
+                    entry.latest_modified_ts = modified_ts;
+                    entry.cover_path = Some(path);
+                }
+            }
+        }
+
+        let mut children = child_map
+            .into_values()
+            .map(|value| AlbumChildFolderItem {
+                name: value.name,
+                relative_path: value.relative_path,
+                photo_count: value.photo_count,
+                cover_path: value.cover_path,
+            })
+            .collect::<Vec<_>>();
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+
+        direct_photos.sort_by(|a, b| b.modified_ts.cmp(&a.modified_ts).then(b.id.cmp(&a.id)));
+
+        let offset = ((page - 1) * page_size) as usize;
+        let page_size_usize = page_size as usize;
+        let total = direct_photos.len();
+        let has_more = offset.saturating_add(page_size_usize) < total;
+        let photos = if offset >= total {
+            Vec::new()
+        } else {
+            let end = (offset + page_size_usize).min(total);
+            direct_photos[offset..end].to_vec()
+        };
+
+        let parent_folder = if folder_rel_path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(pathbuf_to_relative_text(
+                folder_rel_path.parent().unwrap_or_else(|| Path::new("")),
+            ))
+        };
+
+        let mut breadcrumbs = vec![AlbumBreadcrumbItem {
+            name: "根目录".to_string(),
+            relative_path: "".to_string(),
+        }];
+        let mut acc = PathBuf::new();
+        for component in folder_rel_path.components() {
+            let std::path::Component::Normal(seg) = component else {
+                continue;
+            };
+            acc.push(seg);
+            breadcrumbs.push(AlbumBreadcrumbItem {
+                name: seg.to_string_lossy().to_string(),
+                relative_path: pathbuf_to_relative_text(&acc),
+            });
+        }
+
+        Ok::<AlbumFolderResponse, anyhow::Error>(AlbumFolderResponse {
+            root_id,
+            root_path: root_path_text,
+            folder: folder_text,
+            parent_folder,
+            breadcrumbs,
+            children,
+            page,
+            page_size,
+            has_more,
+            photos,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取相册目录任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("根目录不存在或未启用") {
+            (StatusCode::NOT_FOUND, msg)
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("读取相册目录失败: {msg}"))
+        }
+    })?;
+
+    Ok(Json(response))
 }
 
 async fn admin_get_raw_photo(
@@ -2441,6 +2733,44 @@ fn normalize_modified_ts_override(raw: Option<i64>) -> Result<Option<i64>, (Stat
         parsed
     };
     Ok(Some(normalized))
+}
+
+fn normalize_album_relative_folder(raw: Option<&str>) -> Result<PathBuf, (StatusCode, String)> {
+    let Some(value) = raw else {
+        return Ok(PathBuf::new());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(PathBuf::new());
+    }
+
+    sanitize_relative_path(trimmed).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("folder 参数非法: {error}"),
+        )
+    })
+}
+
+fn pathbuf_to_relative_text(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return String::new();
+    }
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn escape_sqlite_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn sanitize_file_name(file_name: &str) -> String {

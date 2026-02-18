@@ -1,15 +1,18 @@
 package com.example.photoapp.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.animate
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -19,7 +22,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,13 +31,10 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,22 +51,29 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.photoapp.data.api.ApiConfig
-import com.example.photoapp.data.model.SyncStatus
 import com.example.photoapp.data.model.UnifiedPhotoItem
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
 
 /**
  * 沉浸式照片查看器 - 全屏体验
@@ -77,22 +84,46 @@ fun ImmersivePhotoViewer(
     photos: List<UnifiedPhotoItem>,
     startIndex: Int,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-    adminToken: String? = null // 管理员 token，存在时走管理员图片接口
+    modifier: Modifier = Modifier
 ) {
     val pagerState = rememberPagerState(
         initialPage = startIndex,
         pageCount = { photos.size }
     )
+    val scope = rememberCoroutineScope()
     var controlsVisible by remember { mutableStateOf(true) }
-    
+    var pagerScrollEnabled by remember { mutableStateOf(true) }
+
+    // 背景透明度 (下滑关闭时渐变)
+    var backgroundAlpha by remember { mutableFloatStateOf(1f) }
+
+    // 进入/退出过渡动画
+    val enterScale = remember { Animatable(0.85f) }
+    val enterAlpha = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        launch { enterScale.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
+        launch { enterAlpha.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
+    }
+
+    // 带退出动画的 dismiss
+    val animatedDismiss: () -> Unit = remember(onDismiss) {
+        {
+            scope.launch {
+                launch { enterScale.animateTo(0.85f, tween(220, easing = FastOutSlowInEasing)) }
+                launch { enterAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing)) }
+            }.invokeOnCompletion { onDismiss() }
+        }
+    }
+
     // 监听页面变化重置控制栏显示
     LaunchedEffect(pagerState.currentPage) {
         controlsVisible = true
+        pagerScrollEnabled = true
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = animatedDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             dismissOnClickOutside = false,
@@ -102,19 +133,34 @@ fun ImmersivePhotoViewer(
         Box(
             modifier = modifier
                 .fillMaxSize()
-                .background(Color.Black)
+                .background(Color.Black.copy(alpha = backgroundAlpha))
+                .graphicsLayer {
+                    scaleX = enterScale.value
+                    scaleY = enterScale.value
+                    alpha = enterAlpha.value
+                }
         ) {
             // 图片分页器
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
+                userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
             ) { page ->
                 val photo = photos[page]
-                ZoomableImage(
+                ZoomableImageUnified(
                     photo = photo,
                     onTap = { controlsVisible = !controlsVisible },
-                    adminToken = adminToken
+                    onZoomStateChanged = { zoomed ->
+                        pagerScrollEnabled = !zoomed
+                    },
+                    onDismiss = animatedDismiss,
+                    onDismissDrag = { progress ->
+                        backgroundAlpha = 1f - progress
+                    },
+                    onDismissDragEnd = {
+                        backgroundAlpha = 1f
+                    }
                 )
             }
 
@@ -129,7 +175,7 @@ fun ImmersivePhotoViewer(
                     currentIndex = pagerState.currentPage + 1,
                     totalCount = photos.size,
                     photoName = photos.getOrNull(pagerState.currentPage)?.fileName ?: "",
-                    onClose = onDismiss,
+                    onClose = animatedDismiss,
                     modifier = Modifier.statusBarsPadding()
                 )
             }
@@ -175,76 +221,392 @@ fun ImmersivePhotoViewer(
 }
 
 /**
- * 可缩放图片组件
+ * 可缩放图片组件 - 现代化手势交互
+ *
+ * 特性：
+ * 1. 双指缩放：基于 TransformableState，支持阻尼效果
+ * 2. 双击缩放：智能中心点缩放，弹簧动画
+ * 3. 拖拽平移：边界限制，弹簧回弹
+ * 4. 惯性滑动：物理减速效果
+ * 5. 下滑关闭：未缩放时垂直拖拽，背景渐变透明
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ZoomableImage(
+private fun ZoomableImageUnified(
     photo: UnifiedPhotoItem,
     onTap: () -> Unit,
-    modifier: Modifier = Modifier,
-    adminToken: String? = null // 管理员 token，存在时走管理员图片接口
+    onZoomStateChanged: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+    onDismissDrag: (progress: Float) -> Unit,
+    onDismissDragEnd: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    // 双击动画任务，手势开始时会取消，避免状态冲突。
-    var doubleTapJob by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
 
+    // ===== 状态定义 =====
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // 使用 Animatable 实现流畅动画
+    val scaleAnim = remember { Animatable(1f) }
+    val offsetXAnim = remember { Animatable(0f) }
+    val offsetYAnim = remember { Animatable(0f) }
+
+    // 下滑关闭：垂直偏移
+    val dismissOffsetY = remember { Animatable(0f) }
+
+    // 瞬时值用于手势跟踪
+    var gestureScale by remember { mutableFloatStateOf(1f) }
+    var gestureOffsetX by remember { mutableFloatStateOf(0f) }
+    var gestureOffsetY by remember { mutableFloatStateOf(0f) }
+
+    // 计算当前值
+    val scale = scaleAnim.value
+    val offsetX = offsetXAnim.value
+    val offsetY = offsetYAnim.value
+    val isZoomed = scale > 1.02f
+
+    // dismiss 阈值 (150dp)
+    val dismissThresholdPx = with(density) { 150.dp.toPx() }
+
+    // 通知父组件
+    LaunchedEffect(isZoomed) {
+        onZoomStateChanged(isZoomed)
+    }
+
+    // ===== 工具函数 =====
+    fun calculateMaxOffset(currentScale: Float): Pair<Float, Float> {
+        if (viewportSize.width <= 0 || viewportSize.height <= 0 || currentScale <= 1f) {
+            return 0f to 0f
+        }
+        val maxX = (viewportSize.width * (currentScale - 1f)) / 2f
+        val maxY = (viewportSize.height * (currentScale - 1f)) / 2f
+        return maxX to maxY
+    }
+
+    fun damp(t: Float): Float = 1f - 1f / (1f + t)
+
+    fun applyScaleDamping(rawScale: Float): Float {
+        return when {
+            rawScale < MIN_SCALE -> MIN_SCALE - (MIN_SCALE - rawScale) * 0.3f
+            rawScale > MAX_SCALE -> MAX_SCALE + (rawScale - MAX_SCALE) * 0.2f
+            else -> rawScale
+        }
+    }
+
+    fun applyOffsetDamping(rawX: Float, rawY: Float, currentScale: Float): Pair<Float, Float> {
+        if (currentScale <= 1.02f) return 0f to 0f
+        val (maxX, maxY) = calculateMaxOffset(currentScale)
+
+        val dampedX = when {
+            rawX < -maxX -> -maxX - damp((-rawX - maxX) / max(maxX, 1f)) * maxX * 0.3f
+            rawX > maxX -> maxX + damp((rawX - maxX) / max(maxX, 1f)) * maxX * 0.3f
+            else -> rawX
+        }
+
+        val dampedY = when {
+            rawY < -maxY -> -maxY - damp((-rawY - maxY) / max(maxY, 1f)) * maxY * 0.3f
+            rawY > maxY -> maxY + damp((rawY - maxY) / max(maxY, 1f)) * maxY * 0.3f
+            else -> rawY
+        }
+
+        return dampedX to dampedY
+    }
+
+    // ===== TransformableState 用于双指缩放 =====
     val transformableState = rememberTransformableState { zoomChange, panChange, _ ->
-        doubleTapJob?.cancel()
-        val newZoom = (zoom * zoomChange).coerceIn(1f, 5f)
-        zoom = newZoom
-        if (zoom > 1f) {
-            offset += panChange
-        } else {
-            offset = Offset.Zero
+        val rawNewScale = gestureScale * zoomChange
+        val newScale = applyScaleDamping(rawNewScale)
+
+        val rawNewX = gestureOffsetX + panChange.x
+        val rawNewY = gestureOffsetY + panChange.y
+        val (dampedX, dampedY) = applyOffsetDamping(rawNewX, rawNewY, newScale)
+
+        gestureScale = newScale
+        gestureOffsetX = dampedX
+        gestureOffsetY = dampedY
+
+        scope.launch {
+            scaleAnim.snapTo(newScale)
+            offsetXAnim.snapTo(dampedX)
+            offsetYAnim.snapTo(dampedY)
+        }
+    }
+
+    // 手势结束后回弹
+    LaunchedEffect(transformableState.isTransformInProgress) {
+        if (!transformableState.isTransformInProgress) {
+            when {
+                scale < MIN_SCALE -> {
+                    scaleAnim.animateTo(MIN_SCALE, springSpec)
+                    gestureScale = MIN_SCALE
+                }
+                scale > MAX_SCALE -> {
+                    scaleAnim.animateTo(MAX_SCALE, springSpec)
+                    gestureScale = MAX_SCALE
+                }
+            }
+
+            val (maxX, maxY) = calculateMaxOffset(scale)
+            val targetX = offsetX.coerceIn(-maxX, maxX)
+            val targetY = offsetY.coerceIn(-maxY, maxY)
+
+            if (scale <= 1.02f) {
+                launch { offsetXAnim.animateTo(0f, springSpec) }
+                launch { offsetYAnim.animateTo(0f, springSpec) }
+                gestureOffsetX = 0f
+                gestureOffsetY = 0f
+            } else {
+                launch { offsetXAnim.animateTo(targetX, springSpec) }
+                launch { offsetYAnim.animateTo(targetY, springSpec) }
+                gestureOffsetX = targetX
+                gestureOffsetY = targetY
+            }
         }
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { viewportSize = it }
+            // 统一手势处理：单击、双击、下滑关闭/拖拽平移
             .pointerInput(photo.uid) {
-                detectTapGestures(
-                    onTap = { onTap() },
-                    onDoubleTap = {
-                        // 双击在 1x 与 2.5x 之间平滑切换。
-                        val targetZoom = if (zoom > 1.05f) 1f else 2.5f
-                        val startZoom = zoom
-                        val startOffset = offset
-                        val targetOffset = if (targetZoom <= 1f) Offset.Zero else offset
-                        doubleTapJob?.cancel()
-                        doubleTapJob = scope.launch {
-                            animate(
-                                initialValue = 0f,
-                                targetValue = 1f,
-                                animationSpec = tween(
-                                    durationMillis = 220,
-                                    easing = FastOutSlowInEasing
-                                )
-                            ) { fraction, _ ->
-                                zoom = lerpFloat(startZoom, targetZoom, fraction)
-                                offset = Offset(
-                                    x = lerpFloat(startOffset.x, targetOffset.x, fraction),
-                                    y = lerpFloat(startOffset.y, targetOffset.y, fraction)
-                                )
+                val velocityTracker = VelocityTracker()
+                var flingJob: kotlinx.coroutines.Job? = null
+
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    velocityTracker.resetTracking()
+                    flingJob?.cancel()
+
+                    var drag = Offset.Zero
+                    var wasTap = true
+                    var isDismissing = false
+                    var isZoomedDragging = false
+                    val tapSlop = viewConfiguration.touchSlop
+                    val downTime = firstDown.uptimeMillis
+
+                    // 追踪拖拽
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val changes = event.changes
+
+                        // 多指 → 让 transformable 处理
+                        if (changes.size > 1) {
+                            break
+                        }
+
+                        val change = changes.first()
+
+                        if (!change.pressed) {
+                            // 手指抬起
+                            val elapsed = change.uptimeMillis - downTime
+                            val totalDrag = hypot(drag.x, drag.y)
+
+                            if (wasTap && totalDrag < tapSlop && elapsed < 300L) {
+                                // 可能是 tap 或 double-tap
+                                // 等待第二次 tap
+                                var secondTap = false
+                                try {
+                                    withTimeout(300L) {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        // 等第二次抬起
+                                        var secondDrag = Offset.Zero
+                                        while (true) {
+                                            val ev2 = awaitPointerEvent()
+                                            val ch2 = ev2.changes.first()
+                                            if (ch2.positionChanged()) {
+                                                secondDrag += ch2.positionChange()
+                                            }
+                                            if (!ch2.pressed) {
+                                                val secondTotal = hypot(secondDrag.x, secondDrag.y)
+                                                if (secondTotal < tapSlop) {
+                                                    secondTap = true
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                } catch (_: androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException) {
+                                    // 超时 = 单击
+                                }
+
+                                if (secondTap) {
+                                    // 双击缩放
+                                    val tapCenter = firstDown.position
+                                    val currentScale = scaleAnim.value
+                                    // 智能双击缩放：以宽度填满为目标，capped 2x~3x
+                                    val targetScale = if (currentScale > 1.05f) {
+                                        1f
+                                    } else {
+                                        DOUBLE_TAP_SCALE
+                                    }
+                                    val viewCenter = Offset(
+                                        viewportSize.width / 2f,
+                                        viewportSize.height / 2f
+                                    )
+
+                                    scope.launch {
+                                        if (targetScale <= 1f) {
+                                            launch { scaleAnim.animateTo(1f, doubleTapSpec) }
+                                            launch { offsetXAnim.animateTo(0f, doubleTapSpec) }
+                                            launch { offsetYAnim.animateTo(0f, doubleTapSpec) }
+                                            gestureScale = 1f
+                                            gestureOffsetX = 0f
+                                            gestureOffsetY = 0f
+                                        } else {
+                                            val delta = viewCenter - tapCenter
+                                            val (maxX, maxY) = calculateMaxOffset(targetScale)
+                                            val targetX = (delta.x * 0.5f).coerceIn(-maxX, maxX)
+                                            val targetY = (delta.y * 0.5f).coerceIn(-maxY, maxY)
+
+                                            launch { scaleAnim.animateTo(targetScale, doubleTapSpec) }
+                                            launch { offsetXAnim.animateTo(targetX, doubleTapSpec) }
+                                            launch { offsetYAnim.animateTo(targetY, doubleTapSpec) }
+                                            gestureScale = targetScale
+                                            gestureOffsetX = targetX
+                                            gestureOffsetY = targetY
+                                        }
+                                    }
+                                } else {
+                                    // 单击
+                                    onTap()
+                                }
+                            } else if (isDismissing) {
+                                // 下滑关闭结束
+                                val currentDismissY = dismissOffsetY.value
+                                val velocity = try {
+                                    velocityTracker.calculateVelocity()
+                                } catch (_: Exception) { null }
+                                val vy = velocity?.y ?: 0f
+
+                                if (abs(currentDismissY) > dismissThresholdPx || abs(vy) > 1500f) {
+                                    // 超过阈值 → 关闭
+                                    scope.launch {
+                                        val targetY = if (currentDismissY > 0) viewportSize.height.toFloat() else -viewportSize.height.toFloat()
+                                        dismissOffsetY.animateTo(targetY, tween(200, easing = FastOutSlowInEasing))
+                                        onDismiss()
+                                    }
+                                } else {
+                                    // 回弹
+                                    scope.launch {
+                                        dismissOffsetY.animateTo(0f, springSpec)
+                                        onDismissDragEnd()
+                                    }
+                                }
+                            } else if (isZoomedDragging) {
+                                // 缩放状态下拖拽结束 → 惯性
+                                val velocity = try {
+                                    velocityTracker.calculateVelocity()
+                                } catch (_: Exception) { null }
+                                val vx = (velocity?.x ?: 0f).coerceIn(-8000f, 8000f)
+                                val vy = (velocity?.y ?: 0f).coerceIn(-8000f, 8000f)
+                                val speed = hypot(vx, vy)
+
+                                flingJob = scope.launch {
+                                    if (speed < 500f) {
+                                        val (maxX, maxY) = calculateMaxOffset(scaleAnim.value)
+                                        val targetX = offsetXAnim.value.coerceIn(-maxX, maxX)
+                                        val targetY = offsetYAnim.value.coerceIn(-maxY, maxY)
+                                        launch { offsetXAnim.animateTo(targetX, springSpec) }
+                                        launch { offsetYAnim.animateTo(targetY, springSpec) }
+                                        gestureOffsetX = targetX
+                                        gestureOffsetY = targetY
+                                    } else {
+                                        val decel = 1200f
+                                        val duration = (speed / decel).coerceIn(0.1f, 0.5f)
+                                        val travelX = vx * duration / 2f * 0.6f
+                                        val travelY = vy * duration / 2f * 0.6f
+
+                                        val (maxX, maxY) = calculateMaxOffset(scaleAnim.value)
+                                        val targetX = (offsetXAnim.value + travelX).coerceIn(-maxX, maxX)
+                                        val targetY = (offsetYAnim.value + travelY).coerceIn(-maxY, maxY)
+
+                                        launch {
+                                            offsetXAnim.animateTo(
+                                                targetX,
+                                                tween((duration * 800).toInt(), easing = tweenEasing)
+                                            )
+                                        }
+                                        launch {
+                                            offsetYAnim.animateTo(
+                                                targetY,
+                                                tween((duration * 800).toInt(), easing = tweenEasing)
+                                            )
+                                        }
+                                        gestureOffsetX = targetX
+                                        gestureOffsetY = targetY
+                                    }
+                                }
+                            }
+                            break
+                        }
+
+                        // 手指移动中
+                        if (change.positionChanged()) {
+                            val dragDelta = change.positionChange()
+                            drag += dragDelta
+                            val totalDrag = hypot(drag.x, drag.y)
+
+                            if (totalDrag > tapSlop) {
+                                wasTap = false
+
+                                val currentScale = scaleAnim.value
+                                val zoomed = currentScale > 1.02f
+
+                                if (!zoomed && !isZoomedDragging) {
+                                    // 未缩放 → 判断方向
+                                    if (!isDismissing && abs(drag.y) > abs(drag.x) * 1.2f) {
+                                        // 垂直拖拽 → 下滑关闭
+                                        isDismissing = true
+                                    } else if (!isDismissing) {
+                                        // 水平 → 不消费，交给 pager
+                                        break
+                                    }
+
+                                    if (isDismissing) {
+                                        change.consume()
+                                        val newDismissY = dismissOffsetY.value + dragDelta.y * 0.9f
+                                        scope.launch { dismissOffsetY.snapTo(newDismissY) }
+                                        val progress = (abs(newDismissY) / dismissThresholdPx).coerceIn(0f, 1f) * 0.6f
+                                        onDismissDrag(progress)
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    }
+                                } else {
+                                    // 已缩放 → 拖拽平移
+                                    isZoomedDragging = true
+                                    change.consume()
+
+                                    val dragMultiplier = 0.95f
+                                    val rawNewX = offsetXAnim.value + dragDelta.x * dragMultiplier
+                                    val rawNewY = offsetYAnim.value + dragDelta.y * dragMultiplier
+                                    val (dampedX, dampedY) = applyOffsetDamping(rawNewX, rawNewY, currentScale)
+
+                                    gestureOffsetX = dampedX
+                                    gestureOffsetY = dampedY
+                                    scope.launch {
+                                        offsetXAnim.snapTo(dampedX)
+                                        offsetYAnim.snapTo(dampedY)
+                                    }
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                }
                             }
                         }
                     }
-                )
-            },
+                }
+            }
+            // 双指缩放
+            .transformable(
+                state = transformableState,
+                canPan = { false }
+            ),
         contentAlignment = Alignment.Center
     ) {
         AsyncImage(
             model = if (!photo.localUri.isNullOrBlank()) {
                 photo.localUri
             } else if (!photo.cloudPath.isNullOrBlank()) {
-                if (adminToken.isNullOrBlank()) {
-                    ApiConfig.buildRawPhotoUrl(photo.cloudPath)
-                } else {
-                    ApiConfig.buildAdminRawPhotoUrl(photo.cloudPath, adminToken)
-                }
+                ApiConfig.buildRawPhotoUrl(photo.cloudPath)
             } else {
                 null
             },
@@ -253,21 +615,16 @@ private fun ZoomableImage(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = zoom
-                    scaleY = zoom
-                    translationX = offset.x
-                    translationY = offset.y
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offsetX
+                    translationY = offsetY + dismissOffsetY.value
                 }
-                // 仅在放大状态允许拖拽图片，1x 时交给外层 pager 处理左右滑动切换。
-                .transformable(
-                    state = transformableState,
-                    canPan = { zoom > 1f }
-                )
         )
 
         // 缩放比例指示器
         AnimatedVisibility(
-            visible = zoom > 1.1f,
+            visible = scale > 1.1f,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.Center)
@@ -277,7 +634,7 @@ private fun ZoomableImage(
                 color = Color.Black.copy(alpha = 0.6f)
             ) {
                 Text(
-                    text = "${(zoom * 100).toInt()}%",
+                    text = "${(scale * 100).toInt()}%",
                     color = Color.White,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
@@ -287,6 +644,29 @@ private fun ZoomableImage(
         }
     }
 }
+
+// ===== 动画配置 =====
+
+private const val MIN_SCALE = 1f
+private const val MAX_SCALE = 5f
+private const val DOUBLE_TAP_SCALE = 2.5f
+
+// 双击缩放动画 - 快速流畅
+private val doubleTapSpec = tween<Float>(
+    durationMillis = 250,
+    easing = FastOutSlowInEasing
+)
+
+// 弹簧回弹动画 - 临界阻尼，接近 Google Photos 的"粘稠"手感
+private val springSpec = spring<Float>(
+    dampingRatio = Spring.DampingRatioNoBouncy,
+    stiffness = Spring.StiffnessMediumLow
+)
+
+// 惯性滑动缓动
+private val tweenEasing = androidx.compose.animation.core.LinearOutSlowInEasing
+
+// ===== 底部组件 =====
 
 /**
  * 顶部栏
@@ -342,7 +722,6 @@ private fun ViewerTopBar(
                 )
             }
 
-            // 占位保持居中
             Spacer(modifier = Modifier.size(48.dp))
         }
     }
@@ -365,15 +744,12 @@ private fun ViewerBottomBar(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            // 照片信息
             photo?.let {
                 Text(
                     text = formatPhotoInfo(it),
                     color = Color.White.copy(alpha = 0.8f),
-                    fontSize = 14.sp,
-                    modifier = Modifier.padding(bottom = 4.dp)
+                    fontSize = 14.sp
                 )
-                SyncStatusIcon(status = it.syncStatus)
             }
         }
     }
@@ -391,21 +767,6 @@ private fun formatPhotoInfo(photo: UnifiedPhotoItem): String {
     return "$date · $size"
 }
 
-@Composable
-private fun SyncStatusIcon(status: SyncStatus) {
-    val (icon, desc) = when (status) {
-        SyncStatus.LOCAL_ONLY -> return // 仅手机端不显示图标
-        SyncStatus.CLOUD_ONLY -> Icons.Default.Cloud to "仅云端"
-        SyncStatus.BOTH -> Icons.Default.Check to "双端"
-    }
-    Icon(
-        imageVector = icon,
-        contentDescription = desc,
-        tint = Color.White.copy(alpha = 0.78f),
-        modifier = Modifier.size(14.dp)
-    )
-}
-
 /**
  * 格式化文件大小
  */
@@ -416,11 +777,4 @@ private fun formatFileSize(bytes: Long): String {
         bytes >= 1_024 -> String.format("%.2f KB", bytes / 1_024.0)
         else -> "$bytes B"
     }
-}
-
-/**
- * 浮点插值，供双击缩放动画使用。
- */
-private fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
-    return start + (end - start) * fraction
 }

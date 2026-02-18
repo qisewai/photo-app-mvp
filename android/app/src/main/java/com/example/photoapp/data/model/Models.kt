@@ -132,6 +132,48 @@ data class RootCreateRequest(
 )
 
 /**
+ * 相册根目录
+ */
+data class AlbumRootItem(
+    val id: Long,
+    @SerializedName("root_path") val rootPath: String
+)
+
+/**
+ * 相册面包屑
+ */
+data class AlbumBreadcrumbItem(
+    val name: String,
+    @SerializedName("relative_path") val relativePath: String
+)
+
+/**
+ * 相册子目录
+ */
+data class AlbumChildFolderItem(
+    val name: String,
+    @SerializedName("relative_path") val relativePath: String,
+    @SerializedName("photo_count") val photoCount: Int,
+    @SerializedName("cover_path") val coverPath: String?
+)
+
+/**
+ * 相册目录浏览响应
+ */
+data class AlbumFolderResponse(
+    @SerializedName("root_id") val rootId: Long,
+    @SerializedName("root_path") val rootPath: String,
+    val folder: String,
+    @SerializedName("parent_folder") val parentFolder: String?,
+    val breadcrumbs: List<AlbumBreadcrumbItem>,
+    val children: List<AlbumChildFolderItem>,
+    val page: Int,
+    @SerializedName("page_size") val pageSize: Int,
+    @SerializedName("has_more") val hasMore: Boolean,
+    val photos: List<PhotoItem>
+)
+
+/**
  * 扫描设置响应
  */
 data class ScanSettingResponse(

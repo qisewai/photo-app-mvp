@@ -162,6 +162,34 @@ class PhotoRepository {
     }
 
     /**
+     * 列出相册根目录
+     */
+    suspend fun albumRoots(token: String): Result<List<AlbumRootItem>> = withContext(Dispatchers.IO) {
+        safeApiCall { api.albumRoots(ApiConfig.buildAuthHeader(token)) }
+    }
+
+    /**
+     * 按目录浏览相册
+     */
+    suspend fun albumFolder(
+        token: String,
+        rootId: Long,
+        folder: String? = null,
+        page: Int = 1,
+        pageSize: Int = 60
+    ): Result<AlbumFolderResponse> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.albumFolder(
+                auth = ApiConfig.buildAuthHeader(token),
+                rootId = rootId,
+                folder = folder,
+                page = page,
+                pageSize = pageSize
+            )
+        }
+    }
+
+    /**
      * 获取地图照片点位
      */
     suspend fun mapPhotos(

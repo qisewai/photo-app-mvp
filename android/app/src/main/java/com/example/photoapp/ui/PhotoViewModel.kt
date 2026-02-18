@@ -52,6 +52,18 @@ data class PhotoUiState(
     val nextPage: Int = 1,
     val hasMore: Boolean = true,
     val groupMode: GroupMode = GroupMode.DAY,
+    // 相册（按文件夹）浏览状态
+    val albumLoading: Boolean = false,
+    val albumLoadingMore: Boolean = false,
+    val albumRoots: List<AlbumRootItem> = emptyList(),
+    val selectedAlbumRootId: Long? = null,
+    val albumCurrentFolder: String = "",
+    val albumParentFolder: String? = null,
+    val albumBreadcrumbs: List<AlbumBreadcrumbItem> = emptyList(),
+    val albumChildren: List<AlbumChildFolderItem> = emptyList(),
+    val albumPhotos: List<UnifiedPhotoItem> = emptyList(),
+    val albumNextPage: Int = 1,
+    val albumHasMore: Boolean = true,
     // 新增：管理员相关状态
     val isLoggedIn: Boolean = false,
     val authToken: String? = null,
@@ -233,6 +245,127 @@ class PhotoViewModel(
         }
     }
 
+    // ==================== 相册（按文件夹）浏览 ====================
+
+    /**
+     * 加载可浏览的相册根目录（对应后端已启用扫描目录）
+     */
+    fun loadAlbumRoots(forceRefresh: Boolean = false) {
+        val token = requireAuthToken() ?: return
+        if (uiState.albumLoading && !forceRefresh) return
+        if (!forceRefresh && uiState.albumRoots.isNotEmpty()) return
+
+        viewModelScope.launch {
+            uiState = uiState.copy(albumLoading = true)
+            val previousSelectedRootId = uiState.selectedAlbumRootId
+            when (val result = repository.albumRoots(token)) {
+                is Result.Success -> {
+                    val roots = result.data
+                    val selectedRootId =
+                        previousSelectedRootId?.takeIf { rootId -> roots.any { it.id == rootId } }
+                            ?: roots.firstOrNull()?.id
+
+                    uiState = uiState.copy(
+                        albumLoading = false,
+                        albumRoots = roots,
+                        selectedAlbumRootId = selectedRootId,
+                        albumCurrentFolder = if (selectedRootId == null) "" else uiState.albumCurrentFolder
+                    )
+
+                    if (selectedRootId == null) {
+                        uiState = uiState.copy(
+                            albumChildren = emptyList(),
+                            albumBreadcrumbs = emptyList(),
+                            albumParentFolder = null,
+                            albumPhotos = emptyList(),
+                            albumNextPage = 1,
+                            albumHasMore = true
+                        )
+                    } else if (forceRefresh || selectedRootId != previousSelectedRootId) {
+                        fetchAlbumFolder(selectedRootId, "", page = 1, reset = true)
+                    }
+                }
+
+                is Result.Error -> {
+                    if (result.exception is ApiException.Unauthorized) {
+                        clearAuthState("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    uiState = uiState.copy(
+                        albumLoading = false,
+                        message = "加载相册目录失败: ${result.exception.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 打开相册根目录
+     */
+    fun openAlbumRoot(rootId: Long) {
+        val token = requireAuthToken() ?: return
+        viewModelScope.launch {
+            fetchAlbumFolder(rootId, folder = "", page = 1, reset = true, token = token)
+        }
+    }
+
+    /**
+     * 打开子目录
+     */
+    fun openAlbumFolder(folder: String) {
+        val token = requireAuthToken() ?: return
+        val rootId = uiState.selectedAlbumRootId ?: return
+        viewModelScope.launch {
+            fetchAlbumFolder(rootId, folder = folder, page = 1, reset = true, token = token)
+        }
+    }
+
+    /**
+     * 返回上级目录
+     */
+    fun openAlbumParentFolder() {
+        val parent = uiState.albumParentFolder ?: return
+        openAlbumFolder(parent)
+    }
+
+    /**
+     * 刷新当前目录
+     */
+    fun refreshAlbumFolder() {
+        val token = requireAuthToken() ?: return
+        val rootId = uiState.selectedAlbumRootId ?: return
+        viewModelScope.launch {
+            fetchAlbumFolder(
+                rootId = rootId,
+                folder = uiState.albumCurrentFolder,
+                page = 1,
+                reset = true,
+                token = token
+            )
+        }
+    }
+
+    /**
+     * 加载当前目录下一页照片
+     */
+    fun loadMoreAlbumPhotos() {
+        if (uiState.albumLoading || uiState.albumLoadingMore || !uiState.albumHasMore) return
+        val token = requireAuthToken() ?: return
+        val rootId = uiState.selectedAlbumRootId ?: return
+        val nextPage = uiState.albumNextPage
+
+        viewModelScope.launch {
+            fetchAlbumFolder(
+                rootId = rootId,
+                folder = uiState.albumCurrentFolder,
+                page = nextPage,
+                reset = false,
+                token = token
+            )
+        }
+    }
+
     // ==================== 扫描功能 ====================
 
     fun scanDefaultDir() {
@@ -284,6 +417,7 @@ class PhotoViewModel(
                             refresh()
                             loadBackupServerStatus()
                             refreshBackupBuckets()
+                            loadAlbumRoots(forceRefresh = true)
                             ensurePeriodicBackupRegistration()
                             onSuccess()
                         }
@@ -574,6 +708,17 @@ class PhotoViewModel(
             currentUser = null,
             pullRefreshing = false,
             galleryPhotos = emptyList(),
+            albumLoading = false,
+            albumLoadingMore = false,
+            albumRoots = emptyList(),
+            selectedAlbumRootId = null,
+            albumCurrentFolder = "",
+            albumParentFolder = null,
+            albumBreadcrumbs = emptyList(),
+            albumChildren = emptyList(),
+            albumPhotos = emptyList(),
+            albumNextPage = 1,
+            albumHasMore = true,
             scanJobs = emptyList(),
             roots = emptyList(),
             scanSettings = null,
@@ -714,6 +859,96 @@ class PhotoViewModel(
                 cloudPhotoCache.add(item)
             }
         }
+    }
+
+    private suspend fun fetchAlbumFolder(
+        rootId: Long,
+        folder: String,
+        page: Int,
+        reset: Boolean,
+        token: String? = null
+    ) {
+        val authToken = token ?: requireAuthToken() ?: return
+        if (reset) {
+            uiState = uiState.copy(
+                albumLoading = true,
+                albumLoadingMore = false
+            )
+        } else {
+            uiState = uiState.copy(albumLoadingMore = true)
+        }
+
+        when (
+            val result = repository.albumFolder(
+                token = authToken,
+                rootId = rootId,
+                folder = folder.ifBlank { null },
+                page = page,
+                pageSize = uiState.pageSize
+            )
+        ) {
+            is Result.Success -> {
+                val response = result.data
+                val pagePhotos = response.photos.map { item -> mapAlbumPhotoToUnified(item) }
+                val mergedPhotos = if (reset) {
+                    pagePhotos
+                } else {
+                    appendUniqueAlbumPhotos(uiState.albumPhotos, pagePhotos)
+                }
+
+                uiState = uiState.copy(
+                    albumLoading = false,
+                    albumLoadingMore = false,
+                    albumRoots = uiState.albumRoots.ifEmpty {
+                        listOf(AlbumRootItem(id = response.rootId, rootPath = response.rootPath))
+                    },
+                    selectedAlbumRootId = response.rootId,
+                    albumCurrentFolder = response.folder,
+                    albumParentFolder = response.parentFolder,
+                    albumBreadcrumbs = response.breadcrumbs,
+                    albumChildren = response.children,
+                    albumPhotos = mergedPhotos,
+                    albumHasMore = response.hasMore,
+                    albumNextPage = if (response.hasMore) page + 1 else page
+                )
+            }
+
+            is Result.Error -> {
+                if (result.exception is ApiException.Unauthorized) {
+                    clearAuthState("登录状态已失效，请重新登录")
+                    return
+                }
+                uiState = uiState.copy(
+                    albumLoading = false,
+                    albumLoadingMore = false,
+                    message = "加载相册目录失败: ${result.exception.message}"
+                )
+            }
+        }
+    }
+
+    private fun mapAlbumPhotoToUnified(photo: PhotoItem): UnifiedPhotoItem {
+        return UnifiedPhotoItem(
+            uid = "album-cloud-${photo.id}",
+            matchKey = buildMatchKey(photo.fileName, photo.fileSize, photo.modifiedTs),
+            fileName = photo.fileName,
+            fileSize = photo.fileSize,
+            modifiedTs = photo.modifiedTs,
+            localUri = null,
+            cloudPath = photo.path,
+            cloudPhotoId = photo.id,
+            syncStatus = SyncStatus.CLOUD_ONLY
+        )
+    }
+
+    private fun appendUniqueAlbumPhotos(
+        oldList: List<UnifiedPhotoItem>,
+        newList: List<UnifiedPhotoItem>
+    ): List<UnifiedPhotoItem> {
+        if (newList.isEmpty()) return oldList
+        val exists = oldList.map { it.uid }.toHashSet()
+        val appended = newList.filterNot { exists.contains(it.uid) }
+        return oldList + appended
     }
 
     private suspend fun refreshLocalGalleryCache() {
@@ -866,6 +1101,7 @@ class PhotoViewModel(
                 )
                 loadBackupServerStatus()
                 refreshBackupBuckets()
+                loadAlbumRoots(forceRefresh = true)
             }
             is Result.Error -> {
                 clearAuthState("登录状态已过期，请重新登录")
@@ -892,10 +1128,21 @@ class PhotoViewModel(
             loading = false,
             pullRefreshing = false,
             loadingMore = false,
+            albumLoading = false,
+            albumLoadingMore = false,
             isLoggedIn = false,
             authToken = null,
             currentUser = null,
             galleryPhotos = emptyList(),
+            albumRoots = emptyList(),
+            selectedAlbumRootId = null,
+            albumCurrentFolder = "",
+            albumParentFolder = null,
+            albumBreadcrumbs = emptyList(),
+            albumChildren = emptyList(),
+            albumPhotos = emptyList(),
+            albumNextPage = 1,
+            albumHasMore = true,
             scanJobs = emptyList(),
             roots = emptyList(),
             scanSettings = null,
