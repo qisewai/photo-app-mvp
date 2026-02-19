@@ -94,6 +94,7 @@ import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.AlbumBreadcrumbItem
 import com.example.photoapp.data.model.AlbumChildFolderItem
 import com.example.photoapp.data.model.AlbumRootItem
+import com.example.photoapp.data.model.PhotoTimelineDayItem
 import com.example.photoapp.data.model.SyncStatus
 import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
@@ -118,6 +119,7 @@ import java.time.temporal.WeekFields
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 private val SegmentedBackground = Color(0xCC151F2C)
 private val SegmentSelected = Color(0xFF2D3A4C)
@@ -308,7 +310,7 @@ fun ModernPhotoScreen(
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
-                    onSeekDay = { day -> viewModel.seekToDay(day) }
+                    onSeekIndex = { index -> viewModel.seekToIndex(index) }
                 )
             }
 
@@ -491,7 +493,7 @@ private fun GalleryTabContent(
     onGroupModeChange: (GroupMode) -> Unit,
     onScanDefault: () -> Unit,
     onPullRefresh: () -> Unit,
-    onSeekDay: (String) -> Unit
+    onSeekIndex: (Int) -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
@@ -506,22 +508,23 @@ private fun GalleryTabContent(
     var hideScrubberJob by remember { mutableStateOf<Job?>(null) }
     var showQuickScrubber by remember { mutableStateOf(false) }
     var scrubberDragging by remember { mutableStateOf(false) }
-    val timelineRange = remember(state.timelineMinDay, state.timelineMaxDay) {
-        buildTimelineRange(state.timelineMinDay, state.timelineMaxDay)
+    // 时间轴索引：按“全量照片数量”映射比例，避免日期不连续导致滑块跳变。
+    val timelineIndex = remember(state.timelineDays, state.timelineTotalPhotos) {
+        buildTimelinePhotoIndex(state.timelineDays, state.timelineTotalPhotos)
     }
     val currentVisibleDayKey by remember(entries, gridState) {
         derivedStateOf {
             resolveCurrentVisibleDayKey(entries, gridState)
         }
     }
-    val passiveScrubberRatio by remember(currentVisibleDayKey, timelineRange) {
+    val passiveScrubberRatio by remember(currentVisibleDayKey, timelineIndex) {
         derivedStateOf {
-            timelineRange?.let { ratioForDay(it, currentVisibleDayKey) } ?: 0f
+            timelineIndex?.ratioForDayKey(currentVisibleDayKey) ?: 0f
         }
     }
 
     fun showScrubberTemporarily() {
-        if (timelineRange == null || timelineRange.spanDays <= 0L) return
+        if (timelineIndex == null || timelineIndex.totalPhotos <= 0) return
         showQuickScrubber = true
         hideScrubberJob?.cancel()
         if (!scrubberDragging) {
@@ -534,8 +537,8 @@ private fun GalleryTabContent(
         }
     }
 
-    LaunchedEffect(gridState, timelineRange?.spanDays) {
-        if (timelineRange == null || timelineRange.spanDays <= 0L) return@LaunchedEffect
+    LaunchedEffect(gridState, timelineIndex?.totalPhotos) {
+        if (timelineIndex == null || timelineIndex.totalPhotos <= 0) return@LaunchedEffect
         snapshotFlow {
             gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
         }
@@ -621,17 +624,19 @@ private fun GalleryTabContent(
                     .padding(bottom = 10.dp)
             )
 
-            if (timelineRange != null && timelineRange.spanDays > 0L && showQuickScrubber) {
+            if (timelineIndex != null && timelineIndex.totalPhotos > 0 && showQuickScrubber) {
                 DateQuickScrubber(
-                    timelineRange = timelineRange,
+                    timelineIndex = timelineIndex,
                     currentRatio = passiveScrubberRatio,
-                    labelForDay = { dayKey ->
-                        buildScrubberBubbleLabel(dayKey)
+                    labelForIndex = { index ->
+                        buildScrubberBubbleLabel(
+                            timelineIndex.dayForIndex(index) ?: state.timelineMaxDay ?: state.timelineMinDay ?: ""
+                        )
                     },
-                    onSeekDay = { targetDay ->
+                    onSeekIndex = { targetIndex ->
                         quickJumpJob?.cancel()
                         quickJumpJob = scope.launch {
-                            onSeekDay(targetDay)
+                            onSeekIndex(targetIndex)
                         }
                     },
                     onInteract = {
@@ -1130,15 +1135,15 @@ private fun GroupHeaderText(title: String) {
 
 @Composable
 private fun DateQuickScrubber(
-    timelineRange: TimelineRange,
+    timelineIndex: TimelinePhotoIndex,
     currentRatio: Float,
-    labelForDay: (String) -> String,
-    onSeekDay: (String) -> Unit,
+    labelForIndex: (Int) -> String,
+    onSeekIndex: (Int) -> Unit,
     onInteract: () -> Unit,
     onDraggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (timelineRange.spanDays <= 0L) return
+    if (timelineIndex.totalPhotos <= 0) return
 
     val safeCurrentRatio = currentRatio.coerceIn(0f, 1f)
     val scope = rememberCoroutineScope()
@@ -1179,9 +1184,11 @@ private fun DateQuickScrubber(
         previewRatio = ratioFromY(y)
     }
 
-    fun dayKeyForRatio(ratio: Float): String {
-        val day = resolveDayFromRatio(timelineRange, ratio)
-        return day.format(DateTimeFormatter.ISO_LOCAL_DATE)
+    fun indexForRatio(ratio: Float): Int {
+        val total = timelineIndex.totalPhotos
+        if (total <= 1) return 0
+        // 顶部 ratio=0 => index=0（最新）；底部 ratio=1 => index=total-1（最旧）。
+        return (ratio.coerceIn(0f, 1f) * (total - 1).toFloat()).roundToInt().coerceIn(0, total - 1)
     }
 
     fun commitSeek(ratio: Float) {
@@ -1193,7 +1200,7 @@ private fun DateQuickScrubber(
             delay(1200)
             seekHolding = false
         }
-        onSeekDay(dayKeyForRatio(ratio))
+        onSeekIndex(indexForRatio(ratio))
     }
 
     val activeRatioTarget = if (dragging || seekHolding) previewRatio else safeCurrentRatio
@@ -1203,7 +1210,7 @@ private fun DateQuickScrubber(
         animationSpec = tween(durationMillis = 70),
         label = "quick_scrubber_ratio"
     )
-    val activeDayKey = if (dragging) dayKeyForRatio(previewRatio) else dayKeyForRatio(activeRatio)
+    val activeIndex = if (dragging) indexForRatio(previewRatio) else indexForRatio(activeRatio)
     val thumbTravelPx = (railHeightPx - handleHeightPx).coerceAtLeast(0f)
     val blueStripTravelPx = (railHeightPx - blueStripHeightPx).coerceAtLeast(0f)
     val thumbTranslationY = thumbTravelPx * activeRatio
@@ -1242,7 +1249,7 @@ private fun DateQuickScrubber(
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Text(
-                    text = labelForDay(activeDayKey),
+                    text = labelForIndex(activeIndex),
                     color = Color.White,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 2,
@@ -1261,7 +1268,7 @@ private fun DateQuickScrubber(
                 .onSizeChanged { size ->
                     railHeightPx = size.height.toFloat().coerceAtLeast(1f)
                 }
-                .pointerInput(timelineRange) {
+                .pointerInput(timelineIndex.totalPhotos) {
                     // 关键点：
                     // 1) 只有按到把手附近才接管拖拽并消费事件，否则让照片墙正常滚动。
                     // 2) 非把手区域支持轻触跳转，但不会阻塞滚动手势。
@@ -1616,6 +1623,82 @@ private data class TimelineRange(
     val maxDay: LocalDate, // 时间轴终点（含）
     val spanDays: Long // 日期跨度（天）
 )
+
+/**
+ * 时间轴索引（按“全量照片序号”映射滑块比例）。
+ *
+ * 设计目标：
+ * - 日期可能不连续（例如 9 月直接跳到 4 月），但照片序列是连续的；
+ * - 滑块应代表“全量照片进度”，而不是“连续日期进度”。
+ */
+private data class TimelinePhotoIndex(
+    val totalPhotos: Int, // 全量照片数
+    val dayKeysDesc: List<String>, // 日期桶（最新 -> 最旧），格式 yyyy-MM-dd
+    val cumulativeEnds: IntArray, // 前缀和（不含 0），用于 index -> day 二分查找
+    val dayStartIndex: Map<String, Int> // day -> 当天在全局照片序列中的起始序号（0=最新）
+) {
+    fun dayForIndex(index: Int): String? {
+        if (totalPhotos <= 0 || dayKeysDesc.isEmpty()) return null
+        val safe = index.coerceIn(0, totalPhotos - 1)
+        // 找到第一个 cumulativeEnd > index 的桶
+        var lo = 0
+        var hi = cumulativeEnds.size - 1
+        var ans = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (safe < cumulativeEnds[mid]) {
+                ans = mid
+                hi = mid - 1
+            } else {
+                lo = mid + 1
+            }
+        }
+        return if (ans in dayKeysDesc.indices) dayKeysDesc[ans] else null
+    }
+
+    fun ratioForDayKey(dayKey: String?): Float {
+        if (totalPhotos <= 1) return 0f
+        val startIndex = dayStartIndex[dayKey] ?: return 0f
+        return (startIndex.toFloat() / (totalPhotos - 1).toFloat()).coerceIn(0f, 1f)
+    }
+}
+
+private fun buildTimelinePhotoIndex(
+    days: List<PhotoTimelineDayItem>,
+    totalPhotosFromApi: Int
+): TimelinePhotoIndex? {
+    if (days.isEmpty()) return null
+    // 后端目前按 day ASC 返回，这里统一按 day DESC（最新->最旧）处理。
+    val sortedDesc = days
+        .filter { it.day.isNotBlank() && it.count > 0 }
+        .sortedByDescending { it.day }
+    if (sortedDesc.isEmpty()) return null
+
+    val cumulativeEnds = IntArray(sortedDesc.size)
+    val dayKeysDesc = ArrayList<String>(sortedDesc.size)
+    val dayStartIndex = LinkedHashMap<String, Int>(sortedDesc.size)
+
+    var sum = 0
+    for ((i, item) in sortedDesc.withIndex()) {
+        val start = sum
+        sum += item.count.coerceAtLeast(0)
+        cumulativeEnds[i] = sum
+        dayKeysDesc.add(item.day)
+        dayStartIndex[item.day] = start
+    }
+    val total = when {
+        totalPhotosFromApi > 0 -> totalPhotosFromApi
+        else -> sum
+    }.coerceAtLeast(0)
+
+    if (total <= 0) return null
+    return TimelinePhotoIndex(
+        totalPhotos = total,
+        dayKeysDesc = dayKeysDesc,
+        cumulativeEnds = cumulativeEnds,
+        dayStartIndex = dayStartIndex
+    )
+}
 
 private fun buildWallEntries(photos: List<UnifiedPhotoItem>, mode: GroupMode): List<WallEntry> {
     if (photos.isEmpty()) return emptyList()

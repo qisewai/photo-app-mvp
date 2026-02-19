@@ -131,6 +131,7 @@ interface PhotoApi {
         @Query("page") page: Int = 1,
         @Query("page_size") pageSize: Int = 30,
         @Query("anchor_day") anchorDay: String? = null,
+        @Query("anchor_index") anchorIndex: Long? = null,
         @Query("anchor_mode") anchorMode: String? = null
     ): Response<PhotoListResponse>
 

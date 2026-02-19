@@ -162,6 +162,7 @@ class PhotoRepository {
         page: Int = 1,
         pageSize: Int = 30,
         anchorDay: String? = null,
+        anchorIndex: Long? = null,
         anchorMode: String? = null
     ): Result<PhotoListResponse> = withContext(Dispatchers.IO) {
         safeApiCall {
@@ -170,6 +171,7 @@ class PhotoRepository {
                 page = page,
                 pageSize = pageSize,
                 anchorDay = anchorDay,
+                anchorIndex = anchorIndex,
                 anchorMode = anchorMode
             )
         }

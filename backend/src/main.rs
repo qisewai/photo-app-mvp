@@ -82,6 +82,9 @@ struct PhotoListQuery {
     page: Option<u32>,
     page_size: Option<u32>,
     anchor_day: Option<String>,
+    // 全局序号锚点：0 表示最新一张，越大越旧。
+    // 用于“滑块按照片总数定位”的场景，避免日期不连续导致的跳变。
+    anchor_index: Option<i64>,
     anchor_mode: Option<String>,
 }
 
@@ -2452,16 +2455,24 @@ async fn list_photos_core(
         .anchor_day
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let anchor_index = query.anchor_index.filter(|value| *value >= 0);
     let anchor_mode = query
         .anchor_mode
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
+    if anchor_day.is_some() && anchor_index.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "anchor_day 与 anchor_index 不能同时使用".to_string(),
+        ));
+    }
+
     if let Some(mode) = anchor_mode.as_deref() {
-        if mode != "day" {
+        if mode != "day" && mode != "index" {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "anchor_mode 仅支持 day".to_string(),
+                "anchor_mode 仅支持 day 或 index".to_string(),
             ));
         }
     }
@@ -2473,12 +2484,36 @@ async fn list_photos_core(
             ));
         }
     }
+    if anchor_index.is_some() && anchor_mode.as_deref() == Some("day") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "使用 anchor_index 时 anchor_mode 应为 index".to_string(),
+        ));
+    }
+    if anchor_day.is_some() && anchor_mode.as_deref() == Some("index") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "使用 anchor_day 时 anchor_mode 应为 day".to_string(),
+        ));
+    }
 
     let db_path = state.db_path.clone();
     let items = tokio::task::spawn_blocking(move || {
         let conn = open_db(&db_path)?;
         let mut effective_offset = offset;
-        if let Some(anchor_day_value) = anchor_day.as_deref() {
+        if let Some(anchor_index_value) = anchor_index {
+            // 以“全局序号”定位锚点：0=最新，total-1=最旧。
+            // 这样滑块可以按“照片总数进度”跳转，不受日期不连续影响。
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(1) FROM photos WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )?;
+            if total > 0 {
+                let clamped = anchor_index_value.clamp(0, total - 1);
+                effective_offset = clamped + offset;
+            }
+        } else if let Some(anchor_day_value) = anchor_day.as_deref() {
             // 按“目标日期及之前最近一天”定位锚点，避免无照片日期跳转为空。
             let anchor_row = conn
                 .query_row(

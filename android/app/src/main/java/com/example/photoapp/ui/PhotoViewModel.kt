@@ -56,6 +56,7 @@ data class PhotoUiState(
     val timelineMinDay: String? = null, // 云端时间轴最早日期（yyyy-MM-dd）
     val timelineMaxDay: String? = null, // 云端时间轴最晚日期（yyyy-MM-dd）
     val timelineDays: List<PhotoTimelineDayItem> = emptyList(), // 云端有照片的日期桶
+    val timelineTotalPhotos: Int = 0, // 云端总照片数（用于滑块按“全量照片进度”定位）
     val groupMode: GroupMode = GroupMode.DAY,
     // 相册（按文件夹）浏览状态
     val albumLoading: Boolean = false,
@@ -173,6 +174,7 @@ class PhotoViewModel(
                 timelineMinDay = null,
                 timelineMaxDay = null,
                 timelineDays = emptyList(),
+                timelineTotalPhotos = 0,
                 message = "请先登录后查看图库"
             )
             return
@@ -274,6 +276,35 @@ class PhotoViewModel(
         }
     }
 
+    /**
+     * 按“全局照片序号”跳转（0=最新，越大越旧）。
+     * 用于右侧滑块：滑块范围代表全量照片进度，而不是连续日期范围。
+     */
+    fun seekToIndex(index: Int) {
+        if (!uiState.isLoggedIn) return
+        if (uiState.loading || uiState.pullRefreshing) return
+        val total = uiState.timelineTotalPhotos
+        if (total <= 0) return
+
+        val safeIndex = index.coerceIn(0, total - 1)
+        val anchorPageHint = (safeIndex / uiState.pageSize.coerceAtLeast(1)) + 1
+        uiState = uiState.copy(
+            loadingMore = true,
+            message = ""
+        )
+        viewModelScope.launch {
+            fetchPage(
+                page = 1,
+                initialLoad = false,
+                anchorIndex = safeIndex.toLong(),
+                anchorMode = "index",
+                resetCache = true,
+                direction = PageLoadDirection.SEEK,
+                anchorPageHint = anchorPageHint
+            )
+        }
+    }
+
     private fun estimateAnchorPage(day: String): Int {
         val pageSize = uiState.pageSize.coerceAtLeast(1)
         if (uiState.timelineDays.isEmpty()) return 1
@@ -292,7 +323,8 @@ class PhotoViewModel(
                 uiState = uiState.copy(
                     timelineMinDay = result.data.minDay,
                     timelineMaxDay = result.data.maxDay,
-                    timelineDays = result.data.days
+                    timelineDays = result.data.days,
+                    timelineTotalPhotos = result.data.totalPhotos
                 )
             }
 
@@ -302,7 +334,10 @@ class PhotoViewModel(
                     return
                 }
                 // 时间轴加载失败不阻断列表加载，保留旧数据继续浏览。
-                uiState = uiState.copy(message = "时间轴加载失败: ${result.exception.message}")
+                uiState = uiState.copy(
+                    message = "时间轴加载失败: ${result.exception.message}",
+                    timelineTotalPhotos = 0
+                )
             }
         }
     }
@@ -311,6 +346,7 @@ class PhotoViewModel(
         page: Int,
         initialLoad: Boolean,
         anchorDay: String? = null,
+        anchorIndex: Long? = null,
         anchorMode: String? = null,
         resetCache: Boolean = false,
         direction: PageLoadDirection = PageLoadDirection.OLDER,
@@ -327,6 +363,7 @@ class PhotoViewModel(
             page = page,
             pageSize = uiState.pageSize,
             anchorDay = anchorDay,
+            anchorIndex = anchorIndex,
             anchorMode = anchorMode
         )
         when (result) {
