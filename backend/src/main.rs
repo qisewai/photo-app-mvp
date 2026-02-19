@@ -190,6 +190,28 @@ struct GeoPhotoResponse {
     truncated: bool,
 }
 
+#[derive(Serialize)]
+struct PhotoMetaResponse {
+    file_name: String,                  // 文件名
+    path: String,                       // 图片路径
+    file_size: i64,                     // 文件大小（字节）
+    modified_ts: i64,                   // 文件修改时间（秒）
+    width: Option<u32>,                 // 图片宽度
+    height: Option<u32>,                // 图片高度
+    make: Option<String>,               // 相机品牌
+    model: Option<String>,              // 相机型号
+    lens_model: Option<String>,         // 镜头型号
+    date_time_original: Option<String>, // 原始拍摄时间
+    f_number: Option<String>,           // 光圈
+    exposure_time: Option<String>,      // 曝光时间
+    iso: Option<u32>,                   // ISO
+    focal_length: Option<String>,       // 焦距
+    orientation: Option<String>,        // 方向
+    software: Option<String>,           // 软件信息
+    latitude: Option<f64>,              // 纬度
+    longitude: Option<f64>,             // 经度
+}
+
 #[derive(Debug, Deserialize)]
 struct RawPhotoQuery {
     path: String,
@@ -206,6 +228,12 @@ struct AdminPreviewPhotoQuery {
     path: String,
     token: Option<String>,
     size: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminPhotoMetaQuery {
+    path: String,
+    token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -543,6 +571,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/v1/admin/albums/folder", get(admin_get_album_folder))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
+        .route("/api/v1/admin/photo-meta", get(admin_get_photo_meta))
         .route(
             "/api/v1/admin/roots",
             get(admin_list_roots).post(admin_add_root),
@@ -1568,6 +1597,107 @@ async fn admin_get_preview_photo(
         require_login_with_optional_token(&headers, query.token.as_deref(), &state).await?;
     let size = PreviewSize::from_query(query.size.as_deref());
     read_preview_photo(&state, session.user_id, &headers, &query.path, size).await
+}
+
+async fn admin_get_photo_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminPhotoMetaQuery>,
+) -> Result<Json<PhotoMetaResponse>, (StatusCode, String)> {
+    let session =
+        require_login_with_optional_token(&headers, query.token.as_deref(), &state).await?;
+    let canonical_file = resolve_indexed_photo_path(&state, session.user_id, &query.path).await?;
+
+    let response = tokio::task::spawn_blocking(move || {
+        let metadata = std::fs::metadata(&canonical_file)?;
+        let file_name = canonical_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let modified_ts = metadata
+            .modified()
+            .ok()
+            .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+            .map(|value| value.as_secs() as i64)
+            .unwrap_or(0);
+        let file_size = metadata.len() as i64;
+
+        let mut width: Option<u32> = None;
+        let mut height: Option<u32> = None;
+        let mut make: Option<String> = None;
+        let mut model: Option<String> = None;
+        let mut lens_model: Option<String> = None;
+        let mut date_time_original: Option<String> = None;
+        let mut f_number: Option<String> = None;
+        let mut exposure_time: Option<String> = None;
+        let mut iso: Option<u32> = None;
+        let mut focal_length: Option<String> = None;
+        let mut orientation: Option<String> = None;
+        let mut software: Option<String> = None;
+        let mut latitude: Option<f64> = None;
+        let mut longitude: Option<f64> = None;
+
+        if let Ok(file) = std::fs::File::open(&canonical_file) {
+            let mut reader = BufReader::new(file);
+            if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+                width = exif_u32(&exif, exif::Tag::PixelXDimension)
+                    .or_else(|| exif_u32(&exif, exif::Tag::ImageWidth));
+                height = exif_u32(&exif, exif::Tag::PixelYDimension)
+                    .or_else(|| exif_u32(&exif, exif::Tag::ImageLength));
+                make = exif_text(&exif, exif::Tag::Make);
+                model = exif_text(&exif, exif::Tag::Model);
+                lens_model = exif_text(&exif, exif::Tag::LensModel);
+                date_time_original = exif_text(&exif, exif::Tag::DateTimeOriginal);
+                f_number = exif_text(&exif, exif::Tag::FNumber);
+                exposure_time = exif_text(&exif, exif::Tag::ExposureTime);
+                iso = exif_u32(&exif, exif::Tag::PhotographicSensitivity)
+                    .or_else(|| exif_u32(&exif, exif::Tag::ISOSpeed));
+                focal_length = exif_text(&exif, exif::Tag::FocalLength);
+                orientation = exif_text(&exif, exif::Tag::Orientation);
+                software = exif_text(&exif, exif::Tag::Software);
+                let gps = exif_gps(&exif);
+                latitude = gps.map(|value| value.0);
+                longitude = gps.map(|value| value.1);
+            }
+        }
+
+        Ok::<PhotoMetaResponse, anyhow::Error>(PhotoMetaResponse {
+            file_name,
+            path: canonical_file.to_string_lossy().to_string(),
+            file_size,
+            modified_ts,
+            width,
+            height,
+            make,
+            model,
+            lens_model,
+            date_time_original,
+            f_number,
+            exposure_time,
+            iso,
+            focal_length,
+            orientation,
+            software,
+            latitude,
+            longitude,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取照片元信息任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取照片元信息失败: {e}"),
+        )
+    })?;
+
+    Ok(Json(response))
 }
 
 async fn admin_list_roots(
@@ -3846,7 +3976,10 @@ fn extract_photo_gps(path: &Path) -> Option<(f64, f64)> {
     let file = std::fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file);
     let exif = exif::Reader::new().read_from_container(&mut reader).ok()?;
+    exif_gps(&exif)
+}
 
+fn exif_gps(exif: &exif::Exif) -> Option<(f64, f64)> {
     let lat_field = exif.get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)?;
     let lat_ref_field = exif.get_field(exif::Tag::GPSLatitudeRef, exif::In::PRIMARY)?;
     let lng_field = exif.get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY)?;
@@ -3874,6 +4007,30 @@ fn extract_photo_gps(path: &Path) -> Option<(f64, f64)> {
     }
 
     Some((latitude, longitude))
+}
+
+fn exif_text(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let text = field.display_value().with_unit(exif).to_string();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn exif_u32(exif: &exif::Exif, tag: exif::Tag) -> Option<u32> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    match &field.value {
+        exif::Value::Byte(values) => values.first().copied().map(|value| value as u32),
+        exif::Value::Short(values) => values.first().copied().map(|value| value as u32),
+        exif::Value::Long(values) => values.first().copied(),
+        exif::Value::Rational(values) => values
+            .first()
+            .and_then(|value| rational_to_f64(*value))
+            .map(|value| value.round() as u32),
+        _ => None,
+    }
 }
 
 fn parse_gps_ref(field: &exif::Field) -> Option<char> {

@@ -12,8 +12,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,6 +76,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChangeConsumed
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -112,8 +116,9 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.time.temporal.WeekFields
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
 
-private val GalleryBackground = Color(0xFF0B1118)
 private val SegmentedBackground = Color(0xCC151F2C)
 private val SegmentSelected = Color(0xFF2D3A4C)
 private val SegmentText = Color(0xFFD7DEE9)
@@ -121,7 +126,7 @@ private val PullRefreshTriggerDistance = 36.dp
 private val GalleryLabelStartPadding = 10.dp
 private val GalleryGridTopPadding = 4.dp
 private val GalleryGridBottomPadding = 126.dp
-private val QuickScrubberBottomPadding = 8.dp
+private val QuickScrubberBottomPadding = GalleryGridBottomPadding
 
 /**
  * 主界面导航
@@ -562,7 +567,7 @@ private fun GalleryTabContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(GalleryBackground)
+                .background(MaterialTheme.colorScheme.background)
         ) {
             // 首屏从“空/加载”到“内容”时使用淡入过渡，减少突兀感。
             Crossfade(
@@ -627,7 +632,6 @@ private fun GalleryTabContent(
                         quickJumpJob?.cancel()
                         quickJumpJob = scope.launch {
                             onSeekDay(targetDay)
-                            gridState.scrollToItem(0)
                         }
                     },
                     onInteract = {
@@ -713,7 +717,7 @@ private fun AlbumTabContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(GalleryBackground)
+                .background(MaterialTheme.colorScheme.background)
         ) {
             when {
                 !hasRoots && !state.albumLoading -> {
@@ -1137,9 +1141,12 @@ private fun DateQuickScrubber(
     if (timelineRange.spanDays <= 0L) return
 
     val safeCurrentRatio = currentRatio.coerceIn(0f, 1f)
+    val scope = rememberCoroutineScope()
     var railHeightPx by remember { mutableStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
     var previewRatio by remember { mutableStateOf(safeCurrentRatio) }
+    var seekHolding by remember { mutableStateOf(false) }
+    var seekReleaseJob by remember { mutableStateOf<Job?>(null) }
     val density = LocalDensity.current
     val trackTouchWidth = 44.dp
     val handleWidth = 36.dp
@@ -1148,10 +1155,16 @@ private fun DateQuickScrubber(
     val blueStripHeight = 58.dp
     val handleHeightPx = with(density) { handleHeight.toPx() }
     val blueStripHeightPx = with(density) { blueStripHeight.toPx() }
+    val handleHitSlopPx = with(density) { 14.dp.toPx() } // 把手额外命中范围，便于单手抓取
 
-    LaunchedEffect(safeCurrentRatio, dragging) {
-        if (!dragging) {
+    LaunchedEffect(safeCurrentRatio, dragging, seekHolding) {
+        if (!dragging && !seekHolding) {
             previewRatio = safeCurrentRatio
+        }
+    }
+    LaunchedEffect(safeCurrentRatio, seekHolding) {
+        if (seekHolding && abs(safeCurrentRatio - previewRatio) < 0.02f) {
+            seekHolding = false
         }
     }
 
@@ -1172,10 +1185,18 @@ private fun DateQuickScrubber(
     }
 
     fun commitSeek(ratio: Float) {
+        previewRatio = ratio
+        seekHolding = true
+        seekReleaseJob?.cancel()
+        // 若网络较慢，最多保留 1.2s，避免滑块永久“锁住”。
+        seekReleaseJob = scope.launch {
+            delay(1200)
+            seekHolding = false
+        }
         onSeekDay(dayKeyForRatio(ratio))
     }
 
-    val activeRatioTarget = if (dragging) previewRatio else safeCurrentRatio
+    val activeRatioTarget = if (dragging || seekHolding) previewRatio else safeCurrentRatio
     // 被动滚动时做短时插值，避免滑块跳动感。
     val activeRatio by animateFloatAsState(
         targetValue = activeRatioTarget,
@@ -1194,6 +1215,10 @@ private fun DateQuickScrubber(
         (thumbTranslationY + (handleHeightPx - bubbleHeightPx) / 2f)
             .coerceIn(0f, (railHeightPx - bubbleHeightPx).coerceAtLeast(0f))
     }
+
+    // 手势协程中要读取这些会变的值，避免捕获旧值导致“第一次正常，后续异常”。
+    val latestRailHeightPx by rememberUpdatedState(railHeightPx)
+    val latestActiveRatio by rememberUpdatedState(activeRatio)
 
     Box(
         modifier = modifier
@@ -1237,35 +1262,67 @@ private fun DateQuickScrubber(
                     railHeightPx = size.height.toFloat().coerceAtLeast(1f)
                 }
                 .pointerInput(timelineRange) {
-                    detectTapGestures { offset ->
-                        val ratio = ratioFromY(offset.y)
-                        previewRatio = ratio
-                        onInteract()
-                        commitSeek(ratio)
-                    }
-                }
-                .pointerInput(timelineRange) {
-                    detectDragGestures(
-                        onDragStart = { startOffset ->
+                    // 关键点：
+                    // 1) 只有按到把手附近才接管拖拽并消费事件，否则让照片墙正常滚动。
+                    // 2) 非把手区域支持轻触跳转，但不会阻塞滚动手势。
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val rail = latestRailHeightPx.coerceAtLeast(1f)
+                        val travel = (rail - handleHeightPx).coerceAtLeast(0f)
+                        val centerY = travel * latestActiveRatio + handleHeightPx / 2f
+                        val isHandleHit =
+                            abs(down.position.y - centerY) <= (handleHeightPx / 2f + handleHitSlopPx)
+
+                        if (isHandleHit) {
                             dragging = true
                             onDraggingChange(true)
-                            updatePreviewByY(startOffset.y)
-                        },
-                        onDrag = { change, _ ->
-                            change.consume()
-                            updatePreviewByY(change.position.y)
-                        },
-                        onDragEnd = {
-                            val ratio = previewRatio
-                            dragging = false
-                            onDraggingChange(false)
-                            commitSeek(ratio)
-                        },
-                        onDragCancel = {
-                            dragging = false
-                            onDraggingChange(false)
+                            updatePreviewByY(down.position.y)
+
+                            try {
+                                drag(down.id) { change ->
+                                    // 把手拖拽时才消费事件，避免阻塞照片墙滚动。
+                                    change.consume()
+                                    updatePreviewByY(change.position.y)
+                                }
+                                val ratio = previewRatio
+                                commitSeek(ratio)
+                            } finally {
+                                // 确保任何取消场景下都能释放拖拽态，避免后续滚动被误判。
+                                dragging = false
+                                onDraggingChange(false)
+                            }
+                        } else {
+                            // 不在把手命中范围：不消费事件，让底层 LazyVerticalGrid/SwipeRefresh 自然处理滚动。
+                            val slop = viewConfiguration.touchSlop
+                            var maxMove = 0f
+                            var consumedByScroll = false
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (change.positionChangeConsumed()) {
+                                    consumedByScroll = true
+                                }
+                                val delta = change.positionChange()
+                                maxMove = max(maxMove, delta.getDistance())
+
+                                if (change.changedToUpIgnoreConsumed()) {
+                                    // 只有“基本没移动”且没被滚动消费时，才认为是 tap 跳转。
+                                    if (!consumedByScroll && maxMove < slop) {
+                                        val ratio = ratioFromY(down.position.y)
+                                        previewRatio = ratio
+                                        onInteract()
+                                        commitSeek(ratio)
+                                    }
+                                    break
+                                }
+                                if (maxMove >= slop) {
+                                    // 已经是滚动/拖动手势了，放弃 tap 识别。
+                                    break
+                                }
+                            }
                         }
-                    )
+                    }
                 }
         ) {
             // 右侧蓝色细条，模拟参考样式的边缘高亮。
@@ -1340,7 +1397,8 @@ private fun GalleryPhotoCell(
             .height(118.dp)
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(2.dp),
-        color = Color(0xFF111A24)
+        // 图片未加载完成时使用主题背景色，避免滑动时出现突兀色块。
+        color = MaterialTheme.colorScheme.background
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             AsyncImage(
@@ -1523,6 +1581,7 @@ private fun ReversePagingEffect(
         snapshotFlow {
             gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
         }
+            .drop(1)
             .map { (index, offset) ->
                 // 靠近顶部时触发向“更新”方向补页。
                 index <= 6 && offset <= 80
@@ -1707,5 +1766,5 @@ private fun resolveCurrentVisibleDayKey(
 
 private fun buildScrubberBubbleLabel(dayKey: String): String {
     val day = parseDayKey(dayKey) ?: return dayKey
-    return day.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
+    return day.format(DateTimeFormatter.ofPattern("yyyy年M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
 }

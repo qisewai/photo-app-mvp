@@ -26,21 +26,25 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -68,7 +72,10 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.photoapp.data.api.ApiConfig
+import com.example.photoapp.data.model.PhotoMetaResponse
 import com.example.photoapp.data.model.UnifiedPhotoItem
+import com.example.photoapp.data.repository.PhotoRepository
+import com.example.photoapp.data.repository.Result
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -101,6 +108,13 @@ fun ImmersivePhotoViewer(
     // 详情页默认隐藏上下工具栏，点击屏幕再显示。
     var controlsVisible by remember { mutableStateOf(false) }
     var pagerScrollEnabled by remember { mutableStateOf(true) }
+    // 上滑后显示元信息面板。
+    var detailVisible by remember { mutableStateOf(false) }
+    // 元信息缓存：按云端 path 复用，减少重复请求。
+    val metaCache = remember { mutableStateMapOf<String, PhotoMetaResponse>() }
+    var metaLoading by remember { mutableStateOf(false) }
+    var metaError by remember { mutableStateOf<String?>(null) }
+    val repository = remember { PhotoRepository() }
 
     // 背景透明度 (下滑关闭时渐变)
     var backgroundAlpha by remember { mutableFloatStateOf(1f) }
@@ -130,6 +144,41 @@ fun ImmersivePhotoViewer(
     // 监听页面变化重置控制栏显示
     LaunchedEffect(pagerState.currentPage) {
         pagerScrollEnabled = true
+        metaError = null
+    }
+
+    LaunchedEffect(detailVisible, pagerState.currentPage, adminToken) {
+        if (!detailVisible) return@LaunchedEffect
+        val photo = photos.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        val cloudPath = photo.cloudPath
+        if (cloudPath.isNullOrBlank()) {
+            metaLoading = false
+            metaError = "本地照片暂无云端 EXIF 数据"
+            return@LaunchedEffect
+        }
+        val token = adminToken
+        if (token.isNullOrBlank()) {
+            metaLoading = false
+            metaError = "未登录，无法读取照片元信息"
+            return@LaunchedEffect
+        }
+        if (metaCache.containsKey(cloudPath)) {
+            metaLoading = false
+            metaError = null
+            return@LaunchedEffect
+        }
+        metaLoading = true
+        metaError = null
+        when (val result = repository.adminPhotoMeta(token, cloudPath)) {
+            is Result.Success -> {
+                metaCache[cloudPath] = result.data
+                metaLoading = false
+            }
+            is Result.Error -> {
+                metaLoading = false
+                metaError = result.exception.message
+            }
+        }
     }
 
     Dialog(
@@ -164,7 +213,17 @@ fun ImmersivePhotoViewer(
                 val photo = photos[page]
                 ZoomableImageUnified(
                     photo = photo,
-                    onTap = { controlsVisible = !controlsVisible },
+                    onTap = {
+                        if (detailVisible) {
+                            detailVisible = false
+                        } else {
+                            controlsVisible = !controlsVisible
+                        }
+                    },
+                    onSwipeUp = {
+                        detailVisible = true
+                        controlsVisible = false
+                    },
                     onZoomStateChanged = { zoomed ->
                         pagerScrollEnabled = !zoomed
                     },
@@ -217,7 +276,7 @@ fun ImmersivePhotoViewer(
 
             // 底部控制栏
             AnimatedVisibility(
-                visible = controlsVisible,
+                visible = controlsVisible && !detailVisible,
                 enter = fadeIn() + slideInVertically { it },
                 exit = fadeOut() + slideOutVertically { it },
                 modifier = Modifier.align(Alignment.BottomCenter)
@@ -251,6 +310,24 @@ fun ImmersivePhotoViewer(
                     )
                 }
             }
+
+            val currentPhoto = photos.getOrNull(pagerState.currentPage)
+            val currentMeta = currentPhoto?.cloudPath?.let { path -> metaCache[path] }
+            AnimatedVisibility(
+                visible = detailVisible,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) {
+                PhotoMetaPanel(
+                    photo = currentPhoto,
+                    meta = currentMeta,
+                    loading = metaLoading,
+                    error = metaError,
+                    onClose = { detailVisible = false },
+                    modifier = Modifier.navigationBarsPadding()
+                )
+            }
         }
     }
 }
@@ -270,6 +347,7 @@ fun ImmersivePhotoViewer(
 private fun ZoomableImageUnified(
     photo: UnifiedPhotoItem,
     onTap: () -> Unit,
+    onSwipeUp: () -> Unit,
     onZoomStateChanged: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onDismissDrag: (progress: Float) -> Unit,
@@ -310,6 +388,8 @@ private fun ZoomableImageUnified(
 
     // dismiss 阈值 (150dp)
     val dismissThresholdPx = with(density) { 150.dp.toPx() }
+    // 上滑唤起元信息阈值。
+    val detailRevealThresholdPx = with(density) { 72.dp.toPx() }
 
     // 通知父组件
     LaunchedEffect(isZoomed) {
@@ -475,6 +555,7 @@ private fun ZoomableImageUnified(
                     var drag = Offset.Zero
                     var wasTap = true
                     var isDismissing = false
+                    var isSwipeUpDragging = false
                     var isZoomedDragging = false
                     val tapSlop = viewConfiguration.touchSlop
                     val downTime = firstDown.uptimeMillis
@@ -565,6 +646,11 @@ private fun ZoomableImageUnified(
                                     // 单击
                                     onTap()
                                 }
+                            } else if (isSwipeUpDragging) {
+                                if (-drag.y > detailRevealThresholdPx) {
+                                    onSwipeUp()
+                                }
+                                onDismissDragEnd()
                             } else if (isDismissing) {
                                 // 下滑关闭结束
                                 val currentDismissY = dismissOffsetY.value
@@ -649,11 +735,16 @@ private fun ZoomableImageUnified(
 
                                 if (!zoomed && !isZoomedDragging) {
                                     // 未缩放 → 判断方向
-                                    if (!isDismissing && abs(drag.y) > abs(drag.x) * 1.2f) {
-                                        // 垂直拖拽 → 下滑关闭
-                                        isDismissing = true
-                                    } else if (!isDismissing) {
-                                        // 水平 → 不消费，交给 pager
+                                    if (!isDismissing && !isSwipeUpDragging && abs(drag.y) > abs(drag.x) * 1.2f) {
+                                        if (drag.y > 0f) {
+                                            // 向下拖拽：关闭手势。
+                                            isDismissing = true
+                                        } else {
+                                            // 向上拖拽：显示元信息面板。
+                                            isSwipeUpDragging = true
+                                        }
+                                    } else if (!isDismissing && !isSwipeUpDragging) {
+                                        // 水平拖拽 → 不消费，交给 pager
                                         break
                                     }
 
@@ -664,6 +755,8 @@ private fun ZoomableImageUnified(
                                         val progress = (abs(newDismissY) / dismissThresholdPx).coerceIn(0f, 1f) * 0.6f
                                         onDismissDrag(progress)
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    } else if (isSwipeUpDragging) {
+                                        change.consume()
                                     }
                                 } else {
                                     // 已缩放 → 拖拽平移
@@ -877,16 +970,142 @@ private fun ViewerBottomBar(
     }
 }
 
+@Composable
+private fun PhotoMetaPanel(
+    photo: UnifiedPhotoItem?,
+    meta: PhotoMetaResponse?,
+    loading: Boolean,
+    error: String?,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = Color.Black.copy(alpha = 0.86f)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "照片详细信息",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                IconButton(
+                    onClick = onClose,
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "关闭详情"
+                    )
+                }
+            }
+
+            if (loading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                }
+            } else {
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        text = "读取元信息失败：$error",
+                        color = Color(0xFFFFB4B4),
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                }
+
+                val resolution = if (meta?.width != null && meta.height != null) {
+                    "${meta.width} x ${meta.height}"
+                } else {
+                    null
+                }
+                val camera = listOfNotNull(meta?.make, meta?.model)
+                    .joinToString(" ")
+                    .ifBlank { null }
+                val location = if (meta?.latitude != null && meta.longitude != null) {
+                    "${String.format("%.6f", meta.latitude)}, ${String.format("%.6f", meta.longitude)}"
+                } else {
+                    null
+                }
+
+                MetaRow("文件名", meta?.fileName ?: photo?.fileName)
+                MetaRow("拍摄时间", meta?.dateTimeOriginal ?: photo?.let { formatPhotoDate(it.modifiedTs) })
+                MetaRow("文件大小", meta?.fileSize?.let { formatFileSize(it) } ?: photo?.let { formatFileSize(it.fileSize) })
+                MetaRow("分辨率", resolution)
+                MetaRow("相机", camera)
+                MetaRow("镜头", meta?.lensModel)
+                MetaRow("光圈", meta?.fNumber)
+                MetaRow("快门", meta?.exposureTime)
+                MetaRow("ISO", meta?.iso?.toString())
+                MetaRow("焦距", meta?.focalLength)
+                MetaRow("方向", meta?.orientation)
+                MetaRow("软件", meta?.software)
+                MetaRow("坐标", location)
+                MetaRow("文件路径", meta?.path ?: photo?.cloudPath)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MetaRow(label: String, value: String?) {
+    if (value.isNullOrBlank()) return
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = label,
+            color = Color.White.copy(alpha = 0.72f),
+            fontSize = 13.sp,
+            modifier = Modifier.padding(end = 12.dp)
+        )
+        Text(
+            text = value,
+            color = Color.White,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
 /**
  * 格式化照片信息
  */
 private fun formatPhotoInfo(photo: UnifiedPhotoItem): String {
-    val date = Instant.ofEpochSecond(photo.modifiedTs)
+    val date = formatPhotoDate(photo.modifiedTs)
+    val size = formatFileSize(photo.fileSize)
+    return "$date · $size"
+}
+
+private fun formatPhotoDate(timestampSec: Long): String {
+    return Instant.ofEpochSecond(timestampSec)
         .atZone(ZoneId.systemDefault())
         .toLocalDateTime()
         .format(DateTimeFormatter.ofPattern("yyyy年MM月dd日 HH:mm"))
-    val size = formatFileSize(photo.fileSize)
-    return "$date · $size"
 }
 
 /**

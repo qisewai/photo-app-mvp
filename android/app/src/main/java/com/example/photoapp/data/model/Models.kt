@@ -111,6 +111,30 @@ data class PhotoTimelineResponse(
 )
 
 /**
+ * 照片 EXIF/元信息
+ */
+data class PhotoMetaResponse(
+    @SerializedName("file_name") val fileName: String,
+    val path: String,
+    @SerializedName("file_size") val fileSize: Long,
+    @SerializedName("modified_ts") val modifiedTs: Long,
+    val width: Int?,
+    val height: Int?,
+    val make: String?,
+    val model: String?,
+    @SerializedName("lens_model") val lensModel: String?,
+    @SerializedName("date_time_original") val dateTimeOriginal: String?,
+    @SerializedName("f_number") val fNumber: String?,
+    @SerializedName("exposure_time") val exposureTime: String?,
+    val iso: Int?,
+    @SerializedName("focal_length") val focalLength: String?,
+    val orientation: String?,
+    val software: String?,
+    val latitude: Double?,
+    val longitude: Double?
+)
+
+/**
  * 地理照片条目
  */
 data class GeoPhotoItem(

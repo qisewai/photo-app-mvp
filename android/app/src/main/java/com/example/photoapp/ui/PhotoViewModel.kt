@@ -109,6 +109,8 @@ class PhotoViewModel(
     private val cloudPhotoCache = mutableListOf<PhotoItem>()
     // 本地照片缓存：每次 refresh 重建
     private val localPhotoCache = mutableListOf<LocalPhotoItem>()
+    // 图库请求版本号：用于让新的跳转/分页请求覆盖旧请求，避免结果乱序回写。
+    private var galleryRequestVersion: Long = 0L
 
     var uiState by mutableStateOf(PhotoUiState())
         private set
@@ -250,7 +252,7 @@ class PhotoViewModel(
 
     fun seekToDay(day: String) {
         if (!uiState.isLoggedIn) return
-        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore) return
+        if (uiState.loading || uiState.pullRefreshing) return
         if (day.isBlank()) return
 
         // 根据时间轴估算锚点所在全局页码，用于后续向上补页。
@@ -314,6 +316,7 @@ class PhotoViewModel(
         direction: PageLoadDirection = PageLoadDirection.OLDER,
         anchorPageHint: Int? = null
     ) {
+        val requestVersion = beginGalleryRequest()
         val token = uiState.authToken
         if (token.isNullOrBlank()) {
             clearAuthState("登录状态已失效，请重新登录")
@@ -328,6 +331,9 @@ class PhotoViewModel(
         )
         when (result) {
             is Result.Success -> {
+                if (!isLatestGalleryRequest(requestVersion)) {
+                    return
+                }
                 val items = result.data.items
                 if (resetCache) {
                     cloudPhotoCache.clear()
@@ -377,6 +383,9 @@ class PhotoViewModel(
                 )
             }
             is Result.Error -> {
+                if (!isLatestGalleryRequest(requestVersion)) {
+                    return
+                }
                 if (result.exception is ApiException.Unauthorized) {
                     clearAuthState("登录状态已失效，请重新登录")
                     return
@@ -394,6 +403,15 @@ class PhotoViewModel(
                 )
             }
         }
+    }
+
+    private fun beginGalleryRequest(): Long {
+        galleryRequestVersion += 1
+        return galleryRequestVersion
+    }
+
+    private fun isLatestGalleryRequest(version: Long): Boolean {
+        return version == galleryRequestVersion
     }
 
     // ==================== 相册（按文件夹）浏览 ====================

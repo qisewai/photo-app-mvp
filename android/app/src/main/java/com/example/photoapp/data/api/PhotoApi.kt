@@ -199,6 +199,16 @@ interface PhotoApi {
     ): Response<okhttp3.ResponseBody>
 
     /**
+     * 获取照片文件元信息（EXIF）
+     */
+    @GET("api/v1/admin/photo-meta")
+    suspend fun adminPhotoMeta(
+        @Header("Authorization") auth: String,
+        @Query("path") path: String,
+        @Query("token") token: String? = null
+    ): Response<PhotoMetaResponse>
+
+    /**
      * 列出扫描目录
      */
     @GET("api/v1/admin/roots")

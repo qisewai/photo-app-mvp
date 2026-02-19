@@ -231,6 +231,18 @@ class PhotoRepository {
     }
 
     /**
+     * 获取单张照片 EXIF/元信息
+     */
+    suspend fun adminPhotoMeta(token: String, path: String): Result<PhotoMetaResponse> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.adminPhotoMeta(
+                auth = ApiConfig.buildAuthHeader(token),
+                path = path
+            )
+        }
+    }
+
+    /**
      * 列出扫描目录
      */
     suspend fun listRoots(token: String): Result<List<RootItem>> = withContext(Dispatchers.IO) {
