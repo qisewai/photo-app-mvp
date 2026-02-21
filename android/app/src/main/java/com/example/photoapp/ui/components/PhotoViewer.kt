@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -67,6 +68,8 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -74,6 +77,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -98,6 +102,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * 沉浸式照片查看器 - 全屏体验
@@ -154,9 +159,15 @@ fun ImmersivePhotoViewer(
     var backgroundAlpha by remember { mutableFloatStateOf(1f) }
     // 详情容器尺寸：用于把缩略图窗口坐标映射到全屏过渡矩阵。
     var viewerSize by remember { mutableStateOf(IntSize.Zero) }
+    // 详情容器在窗口中的矩形：用于把 launchBounds(窗口坐标) 转成详情局部坐标。
+    var viewerBoundsInWindow by remember { mutableStateOf<Rect?>(null) }
     // 共享元素缩略图是否已就绪（就绪后才播放放大动画，避免白屏）。
     var sharedThumbReady by remember(launchPhoto?.uid, launchBoundsInWindow) {
         mutableStateOf(false)
+    }
+    // 共享缩略图原始宽高比：用于从照片墙裁切窗口反推“裁切前内容矩形”。
+    var sharedThumbAspect by remember(launchPhoto?.uid, launchBoundsInWindow) {
+        mutableFloatStateOf(0f)
     }
     // 退出过渡动画（入场不淡入，直接可见）
     val enterAlpha = remember { Animatable(1f) }
@@ -319,6 +330,9 @@ fun ImmersivePhotoViewer(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { viewerSize = it }
+            .onGloballyPositioned { coordinates ->
+                viewerBoundsInWindow = coordinates.boundsInWindow()
+            }
             .background(
                 viewerBackgroundColor.copy(
                     alpha = when {
@@ -378,7 +392,31 @@ fun ImmersivePhotoViewer(
 
             // 共享元素浮层：布局未就绪时也先画出“起点缩略图”，避免首帧闪出全屏详情图。
             val launchBounds = frozenLaunchBoundsInWindow
-            if (launchPhoto != null && launchBounds != null && hasSharedElementOrigin && sharedElementOverlayVisible) {
+            val viewerBounds = viewerBoundsInWindow
+            // 坐标单位自检：理论上 viewerBounds.width 应与 viewerSize.width(px)一致。
+            // 若某些 ROM/版本返回的是 dp 单位，这里用比例系数把坐标统一到 px，避免出现“缩小一半”的错觉。
+            val coordinateToPxScale = if (viewerBounds != null && viewerBounds.width > 0f) {
+                (viewerSize.width.toFloat() / viewerBounds.width).takeIf { it.isFinite() && it > 0f } ?: 1f
+            } else {
+                1f
+            }
+            val launchBoundsLocal = if (launchBounds != null && viewerBounds != null) {
+                Rect(
+                    left = launchBounds.left - viewerBounds.left,
+                    top = launchBounds.top - viewerBounds.top,
+                    right = launchBounds.right - viewerBounds.left,
+                    bottom = launchBounds.bottom - viewerBounds.top
+                )
+            } else {
+                null
+            }
+            val launchBoundsLocalPx = launchBoundsLocal?.let { scaleRect(it, coordinateToPxScale) }
+            if (
+                launchPhoto != null &&
+                launchBoundsLocalPx != null &&
+                hasSharedElementOrigin &&
+                sharedElementOverlayVisible
+            ) {
                 val launchModel = buildViewerThumbModel(launchPhoto, adminToken)
                     ?: buildViewerImageModel(launchPhoto, adminToken)
                 val containerW = viewerSize.width.toFloat().coerceAtLeast(1f)
@@ -386,21 +424,27 @@ fun ImmersivePhotoViewer(
                 val transitionProgress = when {
                     // 布局未就绪：先停在起点，避免闪动。
                     !hasLaunchBounds -> 0f
+                    // 缩略图未就绪前，固定停在起点，避免先用终态尺寸参与计算。
+                    !sharedThumbReady -> 0f
                     sharedGrowActive -> thumbRevealProgress.value.coerceIn(0f, 1f)
                     else -> 1f
                 }
-                // 从缩略图实际渲染尺寸/位置平滑过渡到全屏
-                val currentW = lerpFloat(launchBounds.width, containerW, transitionProgress)
-                val currentH = lerpFloat(launchBounds.height, containerH, transitionProgress)
-                val currentX = lerpFloat(launchBounds.left, 0f, transitionProgress)
-                val currentY = lerpFloat(launchBounds.top, 0f, transitionProgress)
-                val cornerRadius = lerpFloat(4f, 0f, transitionProgress)
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val fallbackAspect = (launchBoundsLocalPx.width / launchBoundsLocalPx.height)
+                    .takeIf { it.isFinite() && it > 0f } ?: 1f
+                val imageAspect = if (sharedThumbAspect > 0f) sharedThumbAspect else fallbackAspect
+                val viewerFitRect = computeFitRect(containerW, containerH, imageAspect)
+                // 与照片墙缩略图圆角一致：起点 2dp -> 终点 0dp。
+                val cornerRadius = lerpFloat(2f, 0f, transitionProgress)
+
+                // 共享元素动画按你描述的思路收敛成 3 步：
+                // 1) 拿到照片墙缩略图窗口 rect（launchBoundsLocal，已从 window 坐标转换为 viewer 局部坐标）
+                // 2) 根据图片宽高比反推出“未裁切内容 rect”（startUncroppedRect）
+                // 3) 将未裁切 rect 过渡到全屏 Fit rect（viewerFitRect）
+                val overlayRequest = remember(launchModel, openSessionToken) {
+                    ImageRequest.Builder(context)
                         .data(launchModel)
                         .allowHardware(true)
                         .precision(Precision.INEXACT)
-                        // 与网格请求统一 memoryCacheKey，尽量复用已解码的缩略图，减少首帧白屏概率。
                         .apply {
                             val keyModel = launchModel
                             if (!keyModel.isNullOrBlank()) {
@@ -410,34 +454,96 @@ fun ImmersivePhotoViewer(
                         .scale(Scale.FILL)
                         .size(gridThumbSizePx, gridThumbSizePx)
                         .crossfade(false)
-                        .build(),
-                    onSuccess = {
-                        sharedThumbReady = true
-                    },
-                    onError = {
-                        sharedThumbReady = true
-                        // 错误时直接结束共享层，避免页面停留在透明覆盖态。
-                        scope.launch {
-                            thumbRevealProgress.snapTo(1f)
-                        }
-                    },
-                    contentDescription = launchPhoto.fileName,
-                    // 共享元素浮层使用 Fit，与详情最终状态保持一致。
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .size(
-                            width = with(density) { currentW.toDp() },
-                            height = with(density) { currentH.toDp() }
+                        .build()
+                }
+
+                if (!hasLaunchBounds || !sharedThumbReady) {
+                    // 布局/缩略图未就绪：先画一帧与照片墙一致的 Crop 缩略图，避免出现“从 0 变大”的错觉。
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    x = launchBoundsLocalPx.left.roundToInt(),
+                                    y = launchBoundsLocalPx.top.roundToInt()
+                                )
+                            }
+                            .size(
+                                width = with(density) { launchBoundsLocalPx.width.toDp() },
+                                height = with(density) { launchBoundsLocalPx.height.toDp() }
+                            )
+                            .graphicsLayer {
+                                shape = RoundedCornerShape(2.dp)
+                                clip = true
+                                alpha = if (sharedThumbReady) 1f else 0f
+                            }
+                    ) {
+                        AsyncImage(
+                            model = overlayRequest,
+                            onSuccess = { state ->
+                                val drawable = state.result.drawable
+                                val iw = drawable.intrinsicWidth
+                                val ih = drawable.intrinsicHeight
+                                if (iw > 0 && ih > 0) {
+                                    sharedThumbAspect = iw.toFloat() / ih.toFloat()
+                                }
+                                sharedThumbReady = true
+                            },
+                            onError = {
+                                sharedThumbReady = true
+                                scope.launch { thumbRevealProgress.snapTo(1f) }
+                            },
+                            contentDescription = launchPhoto.fileName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
                         )
-                        .graphicsLayer {
-                            translationX = currentX
-                            translationY = currentY
-                            shape = RoundedCornerShape(cornerRadius.dp)
-                            clip = true
-                            // 缩略图加载完成前隐藏，避免闪白
-                            alpha = if (sharedThumbReady) 1f else 0f
-                        }
-                )
+                    }
+                } else {
+                    val startUncroppedRect = computeCropExpandedRect(launchBoundsLocalPx, imageAspect)
+                    val currentUncroppedRect = lerpRect(
+                        start = startUncroppedRect,
+                        end = viewerFitRect,
+                        fraction = transitionProgress
+                    )
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    x = currentUncroppedRect.left.roundToInt(),
+                                    y = currentUncroppedRect.top.roundToInt()
+                                )
+                            }
+                            .size(
+                                width = with(density) { currentUncroppedRect.width.toDp() },
+                                height = with(density) { currentUncroppedRect.height.toDp() }
+                            )
+                            .graphicsLayer {
+                                shape = RoundedCornerShape(cornerRadius.dp)
+                                clip = true
+                                alpha = 1f
+                            }
+                    ) {
+                        AsyncImage(
+                            model = overlayRequest,
+                            onSuccess = { state ->
+                                val drawable = state.result.drawable
+                                val iw = drawable.intrinsicWidth
+                                val ih = drawable.intrinsicHeight
+                                if (iw > 0 && ih > 0) {
+                                    sharedThumbAspect = iw.toFloat() / ih.toFloat()
+                                }
+                                sharedThumbReady = true
+                            },
+                            onError = {
+                                sharedThumbReady = true
+                                scope.launch { thumbRevealProgress.snapTo(1f) }
+                            },
+                            contentDescription = launchPhoto.fileName,
+                            // currentUncroppedRect 的宽高比与图片一致，FillBounds 不会产生形变。
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
             }
 
             // 顶部控制栏
@@ -1068,6 +1174,85 @@ private fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
     return start + (end - start) * fraction
 }
 
+/**
+ * 线性插值矩形（窗口坐标系）。
+ */
+private fun lerpRect(start: Rect, end: Rect, fraction: Float): Rect {
+    val t = fraction.coerceIn(0f, 1f)
+    return Rect(
+        left = lerpFloat(start.left, end.left, t),
+        top = lerpFloat(start.top, end.top, t),
+        right = lerpFloat(start.right, end.right, t),
+        bottom = lerpFloat(start.bottom, end.bottom, t)
+    )
+}
+
+/**
+ * 将 rect 按比例缩放到 px 坐标系（用于兼容异常坐标单位）。
+ */
+private fun scaleRect(rect: Rect, scale: Float): Rect {
+    if (!scale.isFinite() || scale <= 0f || scale == 1f) return rect
+    return Rect(
+        left = rect.left * scale,
+        top = rect.top * scale,
+        right = rect.right * scale,
+        bottom = rect.bottom * scale
+    )
+}
+
+/**
+ * 已知照片墙窗口（Crop 后可见区域）与图片宽高比，反推出裁切前内容矩形。
+ */
+private fun computeCropExpandedRect(viewport: Rect, imageAspect: Float): Rect {
+    val safeAspect = imageAspect.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val viewportAspect = (viewport.width / viewport.height)
+        .takeIf { it.isFinite() && it > 0f } ?: 1f
+    return when {
+        safeAspect > viewportAspect -> {
+            val expandedWidth = viewport.height * safeAspect
+            val dx = (expandedWidth - viewport.width) / 2f
+            Rect(
+                left = viewport.left - dx,
+                top = viewport.top,
+                right = viewport.right + dx,
+                bottom = viewport.bottom
+            )
+        }
+
+        safeAspect < viewportAspect -> {
+            val expandedHeight = viewport.width / safeAspect
+            val dy = (expandedHeight - viewport.height) / 2f
+            Rect(
+                left = viewport.left,
+                top = viewport.top - dy,
+                right = viewport.right,
+                bottom = viewport.bottom + dy
+            )
+        }
+
+        else -> viewport
+    }
+}
+
+/**
+ * 计算图片在详情容器中的 Fit 矩形（与详情页 ContentScale.Fit 一致）。
+ */
+private fun computeFitRect(containerW: Float, containerH: Float, imageAspect: Float): Rect {
+    val safeW = containerW.coerceAtLeast(1f)
+    val safeH = containerH.coerceAtLeast(1f)
+    val safeAspect = imageAspect.takeIf { it.isFinite() && it > 0f } ?: 1f
+    val containerAspect = safeW / safeH
+    return if (safeAspect >= containerAspect) {
+        val height = safeW / safeAspect
+        val top = (safeH - height) / 2f
+        Rect(left = 0f, top = top, right = safeW, bottom = top + height)
+    } else {
+        val width = safeH * safeAspect
+        val left = (safeW - width) / 2f
+        Rect(left = left, top = 0f, right = left + width, bottom = safeH)
+    }
+}
+
 private fun buildViewerThumbModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
     if (!photo.localUri.isNullOrBlank()) {
         return photo.localUri
@@ -1095,7 +1280,8 @@ private fun buildThumbMemoryCacheKey(model: String, sizePx: Int): String {
 private const val MIN_SCALE = 1f
 private const val MAX_SCALE = 5f
 private const val DOUBLE_TAP_SCALE = 2.5f
-private const val SharedElementGrowDurationMs = 200
+// 共享元素放大时长：恢复为日常使用的较短时长。
+private const val SharedElementGrowDurationMs = 280
 private const val SharedThumbFallbackTimeoutMs = 520
 
 // 双击缩放动画 - 快速流畅
