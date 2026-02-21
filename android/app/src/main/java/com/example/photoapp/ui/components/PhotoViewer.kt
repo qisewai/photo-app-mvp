@@ -34,6 +34,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Icon
@@ -80,6 +81,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
 import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.PhotoMetaResponse
 import com.example.photoapp.data.model.UnifiedPhotoItem
@@ -107,21 +110,26 @@ fun ImmersivePhotoViewer(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     launchBoundsInWindow: Rect? = null,
+    // 打开详情的会话标识：用于冻结共享元素起点，避免后续 recomposition 改写起点造成闪动。
+    openSessionToken: Int = 0,
     adminToken: String? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val density = LocalDensity.current
     val viewerBackgroundColor = MaterialTheme.colorScheme.background
     // 详情页顶部/底部导航与系统栏统一使用同一主色。
     val chromeBarColor = MaterialTheme.colorScheme.surface
     val chromeContentColor = MaterialTheme.colorScheme.onSurface
+    // 与网格缩略图保持同样请求尺寸，尽量命中内存缓存。
+    val gridThumbSizePx = with(density) { 118.dp.roundToPx() }
     val pagerState = rememberPagerState(
         initialPage = startIndex,
         pageCount = { photos.size }
     )
     val scope = rememberCoroutineScope()
-    // 详情页默认隐藏上下工具栏，点击屏幕再显示。
-    var controlsVisible by remember { mutableStateOf(false) }
+    // 详情页默认显示上下工具栏，点击屏幕切换。
+    var controlsVisible by remember { mutableStateOf(true) }
     var pagerScrollEnabled by remember { mutableStateOf(true) }
     // 上滑后显示元信息面板。
     var detailVisible by remember { mutableStateOf(false) }
@@ -130,28 +138,85 @@ fun ImmersivePhotoViewer(
     var metaLoading by remember { mutableStateOf(false) }
     var metaError by remember { mutableStateOf<String?>(null) }
     val repository = remember { PhotoRepository() }
+    val launchPhoto = photos.getOrNull(startIndex)
+    // 冻结共享元素起点：以打开时的 bounds 为准，避免后续状态变化导致“先显示全屏再回退动画”的闪动。
+    val frozenLaunchBoundsInWindow = remember(openSessionToken) { launchBoundsInWindow }
 
     // 背景透明度 (下滑关闭时渐变)
     var backgroundAlpha by remember { mutableFloatStateOf(1f) }
     // 详情容器尺寸：用于把缩略图窗口坐标映射到全屏过渡矩阵。
     var viewerSize by remember { mutableStateOf(IntSize.Zero) }
-
-    // 进入/退出过渡动画
-    val enterAlpha = remember { Animatable(0f) }
+    // 共享元素缩略图是否已就绪（就绪后才播放放大动画，避免白屏）。
+    var sharedThumbReady by remember(launchPhoto?.uid, launchBoundsInWindow) {
+        mutableStateOf(false)
+    }
+    // 退出过渡动画（入场不淡入，直接可见）
+    val enterAlpha = remember { Animatable(1f) }
     // 入场时缩略图放大过渡进度：0 -> 1
     val thumbRevealProgress = remember { Animatable(0f) }
 
-    LaunchedEffect(Unit) {
-        launch { enterAlpha.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
-        launch { thumbRevealProgress.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
+    // 是否有共享元素起点（不依赖 viewerSize，用于入场动画策略判断）。
+    val hasSharedElementOrigin = frozenLaunchBoundsInWindow != null &&
+        frozenLaunchBoundsInWindow.width > 1f &&
+        frozenLaunchBoundsInWindow.height > 1f
+    // 有起点但布局尺寸未就绪时，仍处于共享元素准备阶段。
+    val waitingSharedLayout = hasSharedElementOrigin &&
+        (viewerSize.width <= 0 || viewerSize.height <= 0)
+    // 动画可执行条件：有有效起点 + 容器尺寸已就绪。
+    val hasLaunchBounds = launchPhoto != null &&
+        hasSharedElementOrigin &&
+        viewerSize.width > 0 &&
+        viewerSize.height > 0
+
+    // 共享元素进行中（只在缩略图就绪后才真正进入动画阶段）。
+    val sharedGrowActive = hasLaunchBounds &&
+        sharedThumbReady &&
+        thumbRevealProgress.value < 0.999f
+    // 包含"缩略图等待加载 + 放大动画进行中"两个阶段；展开完成后立即切到 pager，不做交叉淡出。
+    val sharedElementOverlayVisible = waitingSharedLayout || (
+        hasLaunchBounds &&
+            (sharedGrowActive || !sharedThumbReady)
+        )
+
+    // key(viewerSessionToken) 已保证每次打开是全新 composable，remember 初始值即正确状态。
+    // 仅处理无共享元素起点的降级：直接跳过动画。
+    LaunchedEffect(hasSharedElementOrigin) {
+        if (!hasSharedElementOrigin) {
+            thumbRevealProgress.snapTo(1f)
+            sharedThumbReady = true
+        }
     }
 
-    // 带退出动画的 dismiss
-    val animatedDismiss: () -> Unit = remember(onDismiss) {
+    LaunchedEffect(sharedThumbReady, hasLaunchBounds) {
+        if (hasLaunchBounds && sharedThumbReady && thumbRevealProgress.value < 0.999f) {
+            thumbRevealProgress.animateTo(
+                1f,
+                tween(durationMillis = SharedElementGrowDurationMs, easing = FastOutSlowInEasing)
+            )
+            // 展开完成后 sharedElementOverlayVisible 自动变 false，pager 瞬切显示。
+        }
+    }
+
+    // 共享缩略图在弱网/取消场景下可能长时间不回调，超时后直接退化到无共享动画，避免黑屏卡住。
+    LaunchedEffect(launchPhoto?.uid, frozenLaunchBoundsInWindow, hasLaunchBounds, sharedThumbReady, openSessionToken) {
+        if (!hasLaunchBounds || sharedThumbReady) return@LaunchedEffect
+        delay(SharedThumbFallbackTimeoutMs.toLong())
+        if (!sharedThumbReady) {
+            thumbRevealProgress.snapTo(1f)
+            sharedThumbReady = true
+        }
+    }
+
+    // 关闭详情：直接关闭，避免异步回调未触发导致状态残留。
+    val animatedDismiss: () -> Unit = remember(onDismiss, scope) {
         {
+            // 退出前先复位透明度相关状态，避免极端时序下页面“透明卡住”。
+            backgroundAlpha = 1f
+            sharedThumbReady = true
             scope.launch {
-                launch { enterAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing)) }
-            }.invokeOnCompletion { onDismiss() }
+                thumbRevealProgress.snapTo(1f)
+            }
+            onDismiss()
         }
     }
 
@@ -198,7 +263,8 @@ fun ImmersivePhotoViewer(
     // 详情页显示时，同步系统栏颜色，避免与详情背景割裂。
     if (!view.isInEditMode) {
         // 点击后显示系统栏；默认沉浸隐藏。
-        val showSystemBars = controlsVisible || detailVisible
+        // 共享元素阶段保持原页面系统栏状态，避免入场瞬间闪动。
+        val showSystemBars = controlsVisible || detailVisible || (sharedElementOverlayVisible && sharedThumbReady)
         DisposableEffect(view, viewerBackgroundColor, chromeBarColor, showSystemBars) {
             val window = (view.context as Activity).window
             val controller = WindowCompat.getInsetsController(window, view)
@@ -245,20 +311,31 @@ fun ImmersivePhotoViewer(
         modifier = modifier
             .fillMaxSize()
             .onSizeChanged { viewerSize = it }
-            .background(viewerBackgroundColor.copy(alpha = backgroundAlpha))
+            .background(
+                viewerBackgroundColor.copy(
+                    alpha = when {
+                        // 共享缩略图未就绪时，不画全屏背景，避免“先白一下再动画”。
+                        hasSharedElementOrigin && sharedElementOverlayVisible && !sharedThumbReady -> 0f
+                        // 共享缩略图就绪后，再跟随展开进度渐显背景。
+                        sharedElementOverlayVisible && hasLaunchBounds && sharedThumbReady -> {
+                            thumbRevealProgress.value * backgroundAlpha
+                        }
+                        else -> backgroundAlpha
+                    }
+                )
+            )
             .graphicsLayer {
                 alpha = enterAlpha.value
             }
     ) {
-            val launchOverlayVisible = thumbRevealProgress.value < 0.999f
             // 图片分页器
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        // 共享元素阶段只显示缩略图放大，完成后再切到详情内容。
-                        alpha = if (launchOverlayVisible) 0f else 1f
+                        // 共享元素覆盖期间隐藏 pager，展开完成后瞬切显示。
+                        alpha = if (sharedElementOverlayVisible) 0f else 1f
                     },
                 userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
@@ -291,56 +368,66 @@ fun ImmersivePhotoViewer(
                 )
             }
 
-            val launchPhoto = photos.getOrNull(startIndex)
-            if (launchPhoto != null && launchOverlayVisible) {
+            // 共享元素浮层：布局未就绪时也先画出“起点缩略图”，避免首帧闪出全屏详情图。
+            val launchBounds = frozenLaunchBoundsInWindow
+            if (launchPhoto != null && launchBounds != null && hasSharedElementOrigin && sharedElementOverlayVisible) {
                 val launchModel = buildViewerThumbModel(launchPhoto, adminToken)
                     ?: buildViewerImageModel(launchPhoto, adminToken)
                 val containerW = viewerSize.width.toFloat().coerceAtLeast(1f)
                 val containerH = viewerSize.height.toFloat().coerceAtLeast(1f)
-                val hasLaunchBounds = launchBoundsInWindow != null &&
-                    launchBoundsInWindow.width > 1f &&
-                    launchBoundsInWindow.height > 1f &&
-                    viewerSize.width > 0 &&
-                    viewerSize.height > 0
-                val startScaleX = if (hasLaunchBounds) {
-                    (launchBoundsInWindow!!.width / containerW).coerceIn(0.01f, 1f)
-                } else {
-                    1f
+                val transitionProgress = when {
+                    // 布局未就绪：先停在起点，避免闪动。
+                    !hasLaunchBounds -> 0f
+                    sharedGrowActive -> thumbRevealProgress.value.coerceIn(0f, 1f)
+                    else -> 1f
                 }
-                val startScaleY = if (hasLaunchBounds) {
-                    (launchBoundsInWindow!!.height / containerH).coerceIn(0.01f, 1f)
-                } else {
-                    1f
-                }
-                val startTranslateX = if (hasLaunchBounds) {
-                    launchBoundsInWindow!!.left + launchBoundsInWindow.width / 2f - containerW / 2f
-                } else {
-                    0f
-                }
-                val startTranslateY = if (hasLaunchBounds) {
-                    launchBoundsInWindow!!.top + launchBoundsInWindow.height / 2f - containerH / 2f
-                } else {
-                    0f
-                }
-                val transitionProgress = thumbRevealProgress.value.coerceIn(0f, 1f)
+                // 从缩略图实际渲染尺寸/位置平滑过渡到全屏
+                val currentW = lerpFloat(launchBounds.width, containerW, transitionProgress)
+                val currentH = lerpFloat(launchBounds.height, containerH, transitionProgress)
+                val currentX = lerpFloat(launchBounds.left, 0f, transitionProgress)
+                val currentY = lerpFloat(launchBounds.top, 0f, transitionProgress)
+                val cornerRadius = lerpFloat(4f, 0f, transitionProgress)
                 AsyncImage(
                     model = ImageRequest.Builder(context)
                         .data(launchModel)
-                        .allowHardware(false)
+                        .allowHardware(true)
+                        .precision(Precision.INEXACT)
+                        // 与网格请求统一 memoryCacheKey，尽量复用已解码的缩略图，减少首帧白屏概率。
+                        .apply {
+                            val keyModel = launchModel
+                            if (!keyModel.isNullOrBlank()) {
+                                memoryCacheKey(buildThumbMemoryCacheKey(keyModel, gridThumbSizePx))
+                            }
+                        }
+                        .scale(Scale.FILL)
+                        .size(gridThumbSizePx, gridThumbSizePx)
                         .crossfade(false)
                         .build(),
+                    onSuccess = {
+                        sharedThumbReady = true
+                    },
+                    onError = {
+                        sharedThumbReady = true
+                        // 错误时直接结束共享层，避免页面停留在透明覆盖态。
+                        scope.launch {
+                            thumbRevealProgress.snapTo(1f)
+                        }
+                    },
                     contentDescription = launchPhoto.fileName,
-                    // 与详情主图保持同样的 Fit 策略，过渡更自然。
-                    contentScale = if (hasLaunchBounds) ContentScale.Crop else ContentScale.Fit,
+                    // 共享元素浮层使用 Fit，与详情最终状态保持一致。
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier
-                        .fillMaxSize()
+                        .size(
+                            width = with(density) { currentW.toDp() },
+                            height = with(density) { currentH.toDp() }
+                        )
                         .graphicsLayer {
-                            // 共享元素：从被点击缩略图位置放大到全屏。
-                            scaleX = lerpFloat(startScaleX, 1f, transitionProgress)
-                            scaleY = lerpFloat(startScaleY, 1f, transitionProgress)
-                            translationX = lerpFloat(startTranslateX, 0f, transitionProgress)
-                            translationY = lerpFloat(startTranslateY, 0f, transitionProgress)
-                            alpha = 1f
+                            translationX = currentX
+                            translationY = currentY
+                            shape = RoundedCornerShape(cornerRadius.dp)
+                            clip = true
+                            // 缩略图加载完成前隐藏，避免闪白
+                            alpha = if (sharedThumbReady) 1f else 0f
                         }
                 )
             }
@@ -348,8 +435,8 @@ fun ImmersivePhotoViewer(
             // 顶部控制栏
             AnimatedVisibility(
                 visible = controlsVisible,
-                enter = fadeIn() + slideInVertically { -it },
-                exit = fadeOut() + slideOutVertically { -it },
+                enter = fadeIn(tween(120)) + slideInVertically(tween(120)) { -it },
+                exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it },
                 modifier = Modifier.align(Alignment.TopCenter)
             ) {
                 ViewerTopBar(
@@ -366,8 +453,8 @@ fun ImmersivePhotoViewer(
             // 底部控制栏
             AnimatedVisibility(
                 visible = controlsVisible && !detailVisible,
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it },
+                enter = fadeIn(tween(120)) + slideInVertically(tween(120)) { it },
+                exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { it },
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
                 ViewerBottomBar(
@@ -382,8 +469,8 @@ fun ImmersivePhotoViewer(
             val currentMeta = currentPhoto?.cloudPath?.let { path -> metaCache[path] }
             AnimatedVisibility(
                 visible = detailVisible,
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it },
+                enter = fadeIn(tween(120)) + slideInVertically(tween(120)) { it },
+                exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { it },
                 modifier = Modifier.align(Alignment.BottomCenter)
             ) {
                 PhotoMetaPanel(
@@ -426,6 +513,7 @@ private fun ZoomableImageUnified(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val gridThumbSizePx = with(density) { 118.dp.roundToPx() }
 
     // ===== 状态定义 =====
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -866,6 +954,10 @@ private fun ZoomableImageUnified(
                 model = ImageRequest.Builder(context)
                     .data(thumbModelData)
                     .allowHardware(true)
+                    .precision(Precision.INEXACT)
+                    .memoryCacheKey(buildThumbMemoryCacheKey(thumbModelData, gridThumbSizePx))
+                    .scale(Scale.FILL)
+                    .size(gridThumbSizePx, gridThumbSizePx)
                     .crossfade(false)
                     .build(),
                 contentDescription = photo.fileName,
@@ -877,7 +969,7 @@ private fun ZoomableImageUnified(
                         scaleY = scale
                         translationX = offsetX
                         translationY = offsetY + dismissOffsetY.value
-                    }
+                }
             )
         }
 
@@ -977,11 +1069,21 @@ private fun buildViewerThumbModel(photo: UnifiedPhotoItem, adminToken: String?):
     )
 }
 
+/**
+ * 缩略图内存缓存 key：
+ * 统一网格/共享浮层/详情 thumb 的 key，减少重复解码导致的首帧空白与闪动。
+ */
+private fun buildThumbMemoryCacheKey(model: String, sizePx: Int): String {
+    return "thumb:$sizePx:$model"
+}
+
 // ===== 动画配置 =====
 
 private const val MIN_SCALE = 1f
 private const val MAX_SCALE = 5f
 private const val DOUBLE_TAP_SCALE = 2.5f
+private const val SharedElementGrowDurationMs = 200
+private const val SharedThumbFallbackTimeoutMs = 520
 
 // 双击缩放动画 - 快速流畅
 private val doubleTapSpec = tween<Float>(

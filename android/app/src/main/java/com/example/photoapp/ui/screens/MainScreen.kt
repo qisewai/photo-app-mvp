@@ -73,6 +73,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -80,6 +81,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -273,6 +275,10 @@ fun ModernPhotoScreen(
     var viewerFromAlbum by rememberSaveable { mutableStateOf(false) }
     // 共享元素起点：记录被点击缩略图在窗口中的位置。
     var viewerLaunchBounds by remember { mutableStateOf<Rect?>(null) }
+    // 每次打开详情递增，用于强制重建详情组件，避免内部状态残留。
+    var viewerSessionToken by remember { mutableIntStateOf(0) }
+    // 缓存每张照片最近一次可用的起点矩形，避免偶发拿不到 bounds 导致后续没有动画。
+    val lastKnownPhotoBounds = remember { mutableStateMapOf<String, Rect>() }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
     val wallEntries = remember(state.galleryPhotos, state.groupMode, state.unifiedTimelineDays) {
@@ -364,7 +370,17 @@ fun ModernPhotoScreen(
                     paddingValues = paddingValues,
                     onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = false
-                        viewerLaunchBounds = bounds
+                        // 非空但无效（宽高过小）的 bounds 也视为无效，回退到最近一次有效值。
+                        val resolvedBounds = resolveLaunchBounds(
+                            candidate = bounds,
+                            cached = lastKnownPhotoBounds[photoUid]
+                        )
+                        if (resolvedBounds != null) {
+                            lastKnownPhotoBounds[photoUid] = resolvedBounds
+                        }
+                        viewerLaunchBounds = resolvedBounds
+                        viewerSessionToken += 1
+                        // photoId 最后设置，避免中间状态提前触发旧会话渲染导致首帧闪动。
                         viewerPhotoId = photoUid
                     },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
@@ -406,7 +422,17 @@ fun ModernPhotoScreen(
                     onOpenParentFolder = { viewModel.openAlbumParentFolder() },
                     onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = true
-                        viewerLaunchBounds = bounds
+                        // 非空但无效（宽高过小）的 bounds 也视为无效，回退到最近一次有效值。
+                        val resolvedBounds = resolveLaunchBounds(
+                            candidate = bounds,
+                            cached = lastKnownPhotoBounds[photoUid]
+                        )
+                        if (resolvedBounds != null) {
+                            lastKnownPhotoBounds[photoUid] = resolvedBounds
+                        }
+                        viewerLaunchBounds = resolvedBounds
+                        viewerSessionToken += 1
+                        // photoId 最后设置，避免中间状态提前触发旧会话渲染导致首帧闪动。
                         viewerPhotoId = photoUid
                     },
                     onPullRefresh = { viewModel.refreshAlbumFolder() },
@@ -435,16 +461,19 @@ fun ModernPhotoScreen(
         (bottomTab == BottomTab.Gallery || bottomTab == BottomTab.Albums)
     ) {
         val startIndex = viewerPhotos.indexOfFirst { it.uid == viewerPhotoId }.coerceAtLeast(0)
-        ImmersivePhotoViewer(
-            photos = viewerPhotos,
-            startIndex = startIndex,
-            onDismiss = {
-                viewerPhotoId = null
-                viewerLaunchBounds = null
-            },
-            launchBoundsInWindow = viewerLaunchBounds,
-            adminToken = state.authToken
-        )
+        key(viewerSessionToken) {
+            ImmersivePhotoViewer(
+                photos = viewerPhotos,
+                startIndex = startIndex,
+                onDismiss = {
+                    viewerPhotoId = null
+                    viewerLaunchBounds = null
+                },
+                launchBoundsInWindow = viewerLaunchBounds,
+                openSessionToken = viewerSessionToken,
+                adminToken = state.authToken
+            )
+        }
     }
 }
 
@@ -1543,6 +1572,18 @@ private fun DateQuickScrubber(
     }
 }
 
+private fun isValidLaunchBounds(bounds: Rect?): Boolean {
+    return bounds != null && bounds.width > 1f && bounds.height > 1f
+}
+
+/**
+ * 选择共享元素起点：
+ * 优先使用本次点击的有效 bounds；无效时回退到缓存，保证重复点击同一缩略图也有动画。
+ */
+private fun resolveLaunchBounds(candidate: Rect?, cached: Rect?): Rect? {
+    return if (isValidLaunchBounds(candidate)) candidate else cached
+}
+
 @Composable
 private fun GalleryPhotoCell(
     photo: UnifiedPhotoItem,
@@ -1596,7 +1637,7 @@ private fun GalleryPhotoCell(
                         .size(thumbSizePx, thumbSizePx)
                         .build(),
                     contentDescription = photo.fileName,
-                    // 使用裁切填满卡片，避免留白。
+                    // 照片墙保持裁切填充，维持网格观感。
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                     onLoading = {
