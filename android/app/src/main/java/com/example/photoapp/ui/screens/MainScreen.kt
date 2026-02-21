@@ -86,9 +86,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -103,6 +105,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Scale
@@ -128,8 +131,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -152,10 +155,11 @@ private val GalleryLabelStartPadding = 10.dp
 private val GalleryGridTopPadding = 4.dp
 private val GalleryGridBottomPadding = 126.dp
 private val QuickScrubberBottomPadding = 0.dp // 轨道底边贴住 tab 上沿
-private const val VisibleRangeSampleMs = 100L
-private const val VisibleRangeMinShift = 24L
+private const val VisibleRangeDispatchDebounceMs = 180L
 private const val LocalThumbCacheMaxKb = 24 * 1024 // 24MB
 private const val ThumbLogTag = "GalleryThumb"
+private const val ThumbNetworkResumeDelayMs = 160L
+private const val LocalThumbOversampleFactor = 1.35f
 
 /**
  * 构建读取本地照片所需权限列表（按 Android 版本区分）。
@@ -287,6 +291,25 @@ fun ModernPhotoScreen(
             mode = state.groupMode,
             timelineDays = state.unifiedTimelineDays
         )
+    }
+    // 照片墙全局槽位映射：`xx/xxx` 使用该映射，避免受详情子列表长度影响而抖动。
+    val wallIndexInfo = remember(wallEntries) {
+        var slotIndex = 0
+        val photoSlotIndexByUid = linkedMapOf<String, Int>()
+        wallEntries.forEach { entry ->
+            when (entry) {
+                is WallPhoto -> {
+                    slotIndex += 1
+                    photoSlotIndexByUid[entry.photo.uid] = slotIndex
+                }
+                is WallPlaceholder -> {
+                    // 占位同样占据一个照片槽位，保证总数与照片墙范围一致。
+                    slotIndex += 1
+                }
+                is WallHeader -> Unit
+            }
+        }
+        photoSlotIndexByUid to slotIndex
     }
     val galleryPinnedDate by remember(wallEntries, state.groupMode, galleryGridState) {
         derivedStateOf {
@@ -465,6 +488,9 @@ fun ModernPhotoScreen(
             ImmersivePhotoViewer(
                 photos = viewerPhotos,
                 startIndex = startIndex,
+                // 详情页显示使用“照片墙全局槽位”计数，不随详情子列表变化。
+                displayIndexByUid = wallIndexInfo.first,
+                displayTotalCount = wallIndexInfo.second,
                 onDismiss = {
                     viewerPhotoId = null
                     viewerLaunchBounds = null
@@ -609,7 +635,6 @@ private fun GalleryTabContent(
     var scrubberDragging by remember { mutableStateOf(false) }
     // 最近一次已上报的可见云端索引区间，用于抑制小幅抖动回调。
     var lastDispatchedCloudRange by remember { mutableStateOf<LongRange?>(null) }
-    var lastDispatchedAtMs by remember { mutableLongStateOf(0L) }
     // 日期时间轴：基于“本地+云端按天索引”建立，按日期等距映射。
     val timelineIndex = remember(state.unifiedTimelineDays) {
         buildContinuousDayTimelineIndex(state.unifiedTimelineDays)
@@ -671,24 +696,7 @@ private fun GalleryTabContent(
             }
     }
 
-    LaunchedEffect(entries, gridState) {
-        snapshotFlow {
-            resolveVisibleCloudIndexRange(entries, gridState)
-        }
-            .filterNotNull()
-            .distinctUntilChanged()
-            .collect { range ->
-                val now = System.currentTimeMillis()
-                if (now - lastDispatchedAtMs < VisibleRangeSampleMs) return@collect
-                if (shouldDispatchVisibleCloudRange(lastDispatchedCloudRange, range, VisibleRangeMinShift)) {
-                    onVisibleCloudRangeChange(range.first, range.last)
-                    lastDispatchedCloudRange = range
-                    lastDispatchedAtMs = now
-                }
-            }
-    }
-
-    // 滚动停止后补一次“精确范围”请求，确保静止时可见区完整。
+    // 仅在停止滚动后再上报可见区（防抖），避免滑动过程持续触发 photos-window 请求。
     LaunchedEffect(entries, gridState) {
         snapshotFlow {
             gridState.isScrollInProgress to resolveVisibleCloudIndexRange(entries, gridState)
@@ -696,11 +704,11 @@ private fun GalleryTabContent(
             .filter { pair -> !pair.first && pair.second != null }
             .map { pair -> pair.second!! }
             .distinctUntilChanged()
-            .collect { range ->
+            .collectLatest { range ->
+                delay(VisibleRangeDispatchDebounceMs)
                 if (range != lastDispatchedCloudRange) {
                     onVisibleCloudRangeChange(range.first, range.last)
                     lastDispatchedCloudRange = range
-                    lastDispatchedAtMs = System.currentTimeMillis()
                 }
             }
     }
@@ -770,6 +778,7 @@ private fun GalleryTabContent(
                             loadingMore = state.loadingMore,
                             hasMore = state.hasMore,
                             adminToken = state.authToken,
+                            isScrolling = gridState.isScrollInProgress,
                             onPhotoClick = onPhotoClick
                         )
                     }
@@ -1001,6 +1010,7 @@ private fun AlbumTabContent(
                                     GalleryPhotoCell(
                                         photo = photo,
                                         adminToken = state.authToken,
+                                        isScrolling = gridState.isScrollInProgress,
                                         onClick = { bounds -> onPhotoClick(photo.uid, bounds) }
                                     )
                                 }
@@ -1238,6 +1248,7 @@ private fun GalleryGrid(
     loadingMore: Boolean,
     hasMore: Boolean,
     adminToken: String?,
+    isScrolling: Boolean,
     onPhotoClick: (String, Rect?) -> Unit
 ) {
     LazyVerticalGrid(
@@ -1269,6 +1280,7 @@ private fun GalleryGrid(
                         GalleryPhotoCell(
                             photo = entry.photo,
                             adminToken = adminToken,
+                            isScrolling = isScrolling,
                             onClick = { bounds -> onPhotoClick(entry.photo.uid, bounds) }
                         )
                     }
@@ -1276,7 +1288,7 @@ private fun GalleryGrid(
 
                 is WallPlaceholder -> {
                     item(key = entry.key) {
-                        GalleryPlaceholderCell(stateLabel = "未请求")
+                        GalleryPlaceholderCell()
                     }
                 }
             }
@@ -1296,29 +1308,13 @@ private fun GalleryGrid(
 
 @Composable
 private fun GalleryPlaceholderCell() {
-    GalleryPlaceholderCell(stateLabel = null)
-}
-
-@Composable
-private fun GalleryPlaceholderCell(stateLabel: String?) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(118.dp)
             // 与照片墙背景一致，让占位尽量“隐形”。
             .background(MaterialTheme.colorScheme.background, RoundedCornerShape(2.dp))
-    ) {
-        if (!stateLabel.isNullOrBlank()) {
-            Text(
-                text = stateLabel,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 6.dp)
-            )
-        }
-    }
+    )
 }
 
 @Composable
@@ -1588,29 +1584,125 @@ private fun resolveLaunchBounds(candidate: Rect?, cached: Rect?): Rect? {
 private fun GalleryPhotoCell(
     photo: UnifiedPhotoItem,
     adminToken: String?,
+    isScrolling: Boolean = false,
     onClick: (Rect?) -> Unit
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    // 网格缩略图固定高度 118dp，按该尺寸请求可显著降低解码压力。
-    val thumbSizePx = with(density) { 118.dp.roundToPx() }
+    // 云端缩略图请求基线：维持原尺寸，控制网络与解码压力。
+    val cloudThumbSizePx = with(density) { 118.dp.roundToPx() }
+    // 本地缩略图按实际格子尺寸动态取样，避免固定 118dp 被放大后发糊。
+    var measuredCellMaxEdgePx by remember { mutableIntStateOf(cloudThumbSizePx) }
+    val localThumbSizePx = max(
+        cloudThumbSizePx,
+        (measuredCellMaxEdgePx * LocalThumbOversampleFactor).roundToInt()
+    )
     val localUri = photo.localUri
     val cloudModelData = photo.cloudPath?.let { path ->
         ApiConfig.buildPreviewUrl(path = path, size = "thumb", token = adminToken)
     }
-    // 共享元素动画起点：当前缩略图在窗口中的矩形。
-    var boundsInWindow by remember(photo.uid) { mutableStateOf<Rect?>(null) }
-    // 云端缩略图请求状态：用于区分“未请求”和“请求失败”。
+    // 4b: 仅保存 LayoutCoordinates 引用，不在每帧更新 state。
+    var cellCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    // 云端缩略图请求状态：用于驱动重试。
     var cloudRetryToken by remember(photo.uid) { mutableIntStateOf(0) }
-    var cloudErrorLabel by remember(photo.uid) { mutableStateOf<String?>(null) }
+    // 滚动中遇到瞬态错误时，延迟到停滚后再补重试，避免滚动期放大无效请求。
+    var pendingTransientRetry by remember(photo.uid) { mutableStateOf(false) }
+    // 网络门控：滚动中禁网，停滚后延迟恢复；缓存路径始终可用。
+    var allowNetworkFetch by remember(photo.uid) { mutableStateOf(!isScrolling) }
+    LaunchedEffect(isScrolling, photo.uid) {
+        if (isScrolling) {
+            allowNetworkFetch = false
+        } else {
+            delay(ThumbNetworkResumeDelayMs)
+            allowNetworkFetch = true
+        }
+    }
+    LaunchedEffect(allowNetworkFetch, photo.uid, localUri, cloudRetryToken, pendingTransientRetry) {
+        if (!localUri.isNullOrBlank()) return@LaunchedEffect
+        if (!allowNetworkFetch) return@LaunchedEffect
+        if (pendingTransientRetry && cloudRetryToken < 2) {
+            delay(200)
+            if (pendingTransientRetry && cloudRetryToken < 2) {
+                pendingTransientRetry = false
+                cloudRetryToken += 1
+            }
+        }
+    }
+    // 4a: 统一内存缓存 key，与 PhotoViewer 共享（格式: "thumb:$sizePx:$model"）。
+    val thumbCacheKey = remember(cloudModelData, cloudThumbSizePx) {
+        cloudModelData?.let { "thumb:$cloudThumbSizePx:$it" }
+    }
+    // 正常云端请求：允许磁盘/网络，停滚后使用。
+    val cloudThumbRequest = remember(
+        context,
+        cloudModelData,
+        cloudRetryToken,
+        allowNetworkFetch,
+        cloudThumbSizePx,
+        thumbCacheKey
+    ) {
+        ImageRequest.Builder(context)
+            .data(cloudModelData)
+            // 用参数驱动重试请求，避免同模型下不触发重拉。
+            .setParameter("retry_token", cloudRetryToken)
+            .crossfade(180)
+            .allowHardware(true)
+            .precision(Precision.INEXACT)
+            .scale(Scale.FILL)
+            .size(cloudThumbSizePx, cloudThumbSizePx)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .networkCachePolicy(
+                if (allowNetworkFetch) CachePolicy.ENABLED else CachePolicy.DISABLED
+            )
+            .apply {
+                if (thumbCacheKey != null) {
+                    memoryCacheKey(thumbCacheKey)
+                }
+            }
+            .build()
+    }
+    // 滚动中/网络门控阶段：仅允许命中内存缓存，不触发磁盘/网络读取。
+    val cloudMemoryOnlyRequest = remember(
+        context,
+        cloudModelData,
+        cloudThumbSizePx,
+        thumbCacheKey
+    ) {
+        ImageRequest.Builder(context)
+            .data(cloudModelData)
+            .crossfade(0)
+            .allowHardware(true)
+            .precision(Precision.INEXACT)
+            .scale(Scale.FILL)
+            .size(cloudThumbSizePx, cloudThumbSizePx)
+            .memoryCachePolicy(CachePolicy.ENABLED)
+            .diskCachePolicy(CachePolicy.DISABLED)
+            .networkCachePolicy(CachePolicy.DISABLED)
+            .apply {
+                if (thumbCacheKey != null) {
+                    memoryCacheKey(thumbCacheKey)
+                }
+            }
+            .build()
+    }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .height(118.dp)
             .onGloballyPositioned { coordinates ->
-                boundsInWindow = coordinates.boundsInWindow()
+                cellCoordinates = coordinates
+                val edge = max(coordinates.size.width, coordinates.size.height)
+                    .coerceAtLeast(cloudThumbSizePx)
+                if (edge != measuredCellMaxEdgePx) {
+                    measuredCellMaxEdgePx = edge
+                }
             }
-            .clickable { onClick(boundsInWindow) },
+            .clickable {
+                // 4b: 点击时从保存的 coordinates 获取 boundsInWindow。
+                val bounds = cellCoordinates?.takeIf { it.isAttached }?.boundsInWindow()
+                onClick(bounds)
+            },
         shape = RoundedCornerShape(2.dp),
         // 与照片墙背景一致，避免占位色块突兀。
         color = MaterialTheme.colorScheme.background
@@ -1620,66 +1712,55 @@ private fun GalleryPhotoCell(
                 LocalThumbnailImage(
                     context = context,
                     localUri = localUri,
-                    thumbSizePx = thumbSizePx,
-                    contentDescription = photo.fileName
+                    thumbSizePx = localThumbSizePx,
+                    contentDescription = photo.fileName,
+                    isScrolling = isScrolling
                 )
             } else {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(cloudModelData)
-                        // 用参数驱动重试请求，避免同模型下不触发重拉。
-                        .setParameter("retry_token", cloudRetryToken)
-                        // 云端缩略图做轻量淡入，降低“突然出现”的生硬感。
-                        .crossfade(180)
-                        .allowHardware(true)
-                        .precision(Precision.INEXACT)
-                        .scale(Scale.FILL)
-                        .size(thumbSizePx, thumbSizePx)
-                        .build(),
-                    contentDescription = photo.fileName,
-                    // 照片墙保持裁切填充，维持网格观感。
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                    onLoading = {
-                        cloudErrorLabel = null
-                    },
-                    onSuccess = {
-                        cloudErrorLabel = null
-                    },
-                    onError = { state ->
-                        val throwable = state.result.throwable
-                        // 输出到 logcat，便于定位具体失败原因。
-                        logThumbError(
-                            throwable = throwable,
-                            photoUid = photo.uid,
-                            cloudPath = photo.cloudPath,
-                            retry = cloudRetryToken
-                        )
-                        // 瞬态错误自动重试最多 2 次，覆盖快速滑动下的取消/网络抖动。
-                        if (cloudRetryToken < 2 && isTransientThumbError(throwable)) {
-                            cloudRetryToken += 1
-                            cloudErrorLabel = "重试中(${cloudRetryToken}/2)"
-                        } else {
-                            cloudErrorLabel = conciseThumbError(throwable)
+                if (isScrolling || !allowNetworkFetch) {
+                    // 滚动中只尝试内存命中，未命中直接保持占位，不做失败日志/重试。
+                    AsyncImage(
+                        model = cloudMemoryOnlyRequest,
+                        contentDescription = photo.fileName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                        onLoading = { pendingTransientRetry = false },
+                        onSuccess = { pendingTransientRetry = false },
+                        onError = { pendingTransientRetry = false }
+                    )
+                } else {
+                    AsyncImage(
+                        model = cloudThumbRequest,
+                        contentDescription = photo.fileName,
+                        // 照片墙保持裁切填充，维持网格观感。
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                        onLoading = {
+                            pendingTransientRetry = false
+                        },
+                        onSuccess = {
+                            pendingTransientRetry = false
+                        },
+                        onError = { state ->
+                            val throwable = state.result.throwable
+                            val transientError = isTransientThumbError(throwable)
+                            var scheduledRetry = false
+                            pendingTransientRetry = false
+                            if (transientError && cloudRetryToken < 2) {
+                                cloudRetryToken += 1
+                                scheduledRetry = true
+                            }
+                            // 输出到 logcat，便于定位具体失败原因。
+                            logThumbError(
+                                throwable = throwable,
+                                photoUid = photo.uid,
+                                cloudPath = photo.cloudPath,
+                                retry = cloudRetryToken,
+                                isScrolling = false,
+                                transient = transientError,
+                                scheduledRetry = scheduledRetry
+                            )
                         }
-                    }
-                )
-            }
-            if (!cloudErrorLabel.isNullOrBlank() && localUri.isNullOrBlank()) {
-                Surface(
-                    color = Color(0xB0202B38),
-                    shape = RoundedCornerShape(6.dp),
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(horizontal = 6.dp)
-                ) {
-                    Text(
-                        text = cloudErrorLabel.orEmpty(),
-                        color = Color(0xFFE5ECF5),
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -1710,52 +1791,6 @@ private fun isTransientThumbError(throwable: Throwable?): Boolean {
         message.contains("timeout")
 }
 
-/**
- * 生成简短可读的缩略图错误提示，便于区分“请求失败”与“未请求”。
- */
-private fun conciseThumbError(throwable: Throwable?): String {
-    if (throwable == null) return "失败:未知错误"
-
-    // 先按异常类型/根因分类，避免被外层“Network request failed”覆盖真实原因。
-    val root = rootCause(throwable)
-    val rootMessage = root.message.orEmpty().lowercase(Locale.ROOT)
-    val message = throwable.message.orEmpty().lowercase(Locale.ROOT)
-
-    return when {
-        root is InterruptedIOException ||
-            rootMessage.contains("interrupted") ||
-            rootMessage.contains("canceled") ||
-            rootMessage.contains("cancelled") ->
-            "失败:请求取消"
-        root is SocketTimeoutException ||
-            rootMessage.contains("timeout") ||
-            message.contains("timeout") ->
-            "失败:请求超时"
-        root is UnknownHostException ||
-            rootMessage.contains("unable to resolve host") ->
-            "失败:DNS失败"
-        root is ConnectException ||
-            rootMessage.contains("failed to connect") ||
-            rootMessage.contains("connection refused") ->
-            "失败:连接失败"
-        root is IllegalStateException &&
-            (rootMessage.contains("closed") || rootMessage.contains("cancel")) ->
-            "失败:请求中断"
-        root is IllegalStateException ->
-            "失败:状态异常"
-        message.contains("401") || message.contains("403") || message.contains("forbidden") || message.contains("unauthorized") ->
-            "失败:无权限"
-        message.contains("404") || message.contains("not found") ->
-            "失败:资源不存在"
-        message.contains("network request failed") || message.contains("network") ->
-            "失败:网络层异常(${root.javaClass.simpleName})"
-        else -> {
-            val brief = root.message.orEmpty().ifBlank { throwable.message.orEmpty() }.trim()
-            if (brief.isBlank()) "失败:未知错误" else "失败:${brief.take(20)}"
-        }
-    }
-}
-
 private fun rootCause(throwable: Throwable): Throwable {
     var current: Throwable = throwable
     var guard = 0
@@ -1773,10 +1808,16 @@ private fun logThumbError(
     throwable: Throwable?,
     photoUid: String,
     cloudPath: String?,
-    retry: Int
+    retry: Int,
+    isScrolling: Boolean,
+    transient: Boolean,
+    scheduledRetry: Boolean
 ) {
     if (throwable == null) {
-        Log.e(ThumbLogTag, "thumb load failed: uid=$photoUid retry=$retry cause=<null>")
+        Log.e(
+            ThumbLogTag,
+            "thumb load failed: uid=$photoUid retry=$retry scrolling=$isScrolling transient=$transient scheduledRetry=$scheduledRetry cause=<null>"
+        )
         return
     }
     val chain = buildString {
@@ -1796,7 +1837,7 @@ private fun logThumbError(
     }
     Log.e(
         ThumbLogTag,
-        "thumb load failed: uid=$photoUid retry=$retry path=${cloudPath.orEmpty()} chain=$chain",
+        "thumb load failed: uid=$photoUid retry=$retry scrolling=$isScrolling transient=$transient scheduledRetry=$scheduledRetry path=${cloudPath.orEmpty()} chain=$chain",
         throwable
     )
 }
@@ -1806,16 +1847,17 @@ private fun LocalThumbnailImage(
     context: android.content.Context,
     localUri: String,
     thumbSizePx: Int,
-    contentDescription: String
+    contentDescription: String,
+    isScrolling: Boolean = false
 ) {
     val cacheKey = remember(localUri, thumbSizePx) { "$localUri@$thumbSizePx" }
     var bitmap by remember(cacheKey) { mutableStateOf(LocalThumbCache.get(cacheKey)) }
     var fallbackToAsyncImage by remember(cacheKey) { mutableStateOf(false) }
     val uri = remember(localUri) { runCatching { Uri.parse(localUri) }.getOrNull() }
-    // 本地缩略图加载完成后做轻量淡入，避免画面跳变。
+    // 4c: 滚动中跳过淡入动画，直接设为 1f；停止后恢复动画过渡。
     val bitmapAlpha by animateFloatAsState(
-        targetValue = if (bitmap != null) 1f else 0f,
-        animationSpec = tween(durationMillis = 180),
+        targetValue = if (bitmap != null || isScrolling) 1f else 0f,
+        animationSpec = if (isScrolling) tween(durationMillis = 0) else tween(durationMillis = 180),
         label = "local_thumb_alpha"
     )
 
@@ -1837,6 +1879,7 @@ private fun LocalThumbnailImage(
                 bitmap = bitmap!!.asImageBitmap(),
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer { alpha = bitmapAlpha }
@@ -1849,12 +1892,14 @@ private fun LocalThumbnailImage(
                     .data(localUri)
                     .crossfade(180)
                     .allowHardware(true)
-                    .precision(Precision.INEXACT)
+                    // 本地兜底走原图解码时使用精确尺寸，减少糊图。
+                    .precision(Precision.EXACT)
                     .scale(Scale.FILL)
                     .size(thumbSizePx, thumbSizePx)
                     .build(),
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.High,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -2509,24 +2554,6 @@ private fun resolveVisibleCloudIndexRange(
         if (cloudIndex != null) return cloudIndex..cloudIndex
     }
     return null
-}
-
-/**
- * 控制可见区上报频率：仅当区间变化足够大或不再重叠时才触发。
- */
-private fun shouldDispatchVisibleCloudRange(
-    previous: LongRange?,
-    next: LongRange,
-    minShift: Long
-): Boolean {
-    if (previous == null) return true
-    val safeShift = minShift.coerceAtLeast(1L)
-    val edgeShift = max(
-        abs(next.first - previous.first),
-        abs(next.last - previous.last)
-    )
-    val nonOverlap = next.last < previous.first || next.first > previous.last
-    return nonOverlap || edgeShift >= safeShift
 }
 
 private fun resolveCurrentVisiblePhotoProgress(

@@ -107,6 +107,10 @@ import kotlin.math.min
 fun ImmersivePhotoViewer(
     photos: List<UnifiedPhotoItem>,
     startIndex: Int,
+    // 顶部“xx/xxx”中的当前序号映射（uid -> 全局序号，1-based）。
+    displayIndexByUid: Map<String, Int> = emptyMap(),
+    // 顶部“xx/xxx”中的总数；未传时回退为当前浏览列表总数。
+    displayTotalCount: Int? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     launchBoundsInWindow: Rect? = null,
@@ -117,6 +121,10 @@ fun ImmersivePhotoViewer(
     val context = LocalContext.current
     val view = LocalView.current
     val density = LocalDensity.current
+    // 详情头部显示的总数：优先使用外部传入的照片墙总数。
+    val shownTotalCount = (displayTotalCount ?: photos.size).let { total ->
+        if (total > 0) total else photos.size
+    }
     val viewerBackgroundColor = MaterialTheme.colorScheme.background
     // 详情页顶部/底部导航与系统栏统一使用同一主色。
     val chromeBarColor = MaterialTheme.colorScheme.surface
@@ -440,8 +448,13 @@ fun ImmersivePhotoViewer(
                 modifier = Modifier.align(Alignment.TopCenter)
             ) {
                 ViewerTopBar(
-                    currentIndex = pagerState.currentPage + 1,
-                    totalCount = photos.size,
+                    // 优先显示照片墙全局序号；缺失时回退到详情子列表序号。
+                    currentIndex = photos
+                        .getOrNull(pagerState.currentPage)
+                        ?.uid
+                        ?.let { uid -> displayIndexByUid[uid] }
+                        ?: (pagerState.currentPage + 1),
+                    totalCount = shownTotalCount,
                     photoName = photos.getOrNull(pagerState.currentPage)?.fileName ?: "",
                     onClose = animatedDismiss,
                     containerColor = chromeBarColor,

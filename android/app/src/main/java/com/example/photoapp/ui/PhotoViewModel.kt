@@ -143,6 +143,8 @@ class PhotoViewModel(
     private var galleryRequestVersion: Long = 0L
     // 云端窗口回包后延迟合并 UI，避免高频回包引发频繁全量重建。
     private var galleryRebuildJob: Job? = null
+    // 可见区请求后的扩窗预取任务：新的可见区到来时取消旧任务，避免重复预取。
+    private var cloudWindowPrefetchJob: Job? = null
     // 累积的云端总数提示，批量回写到 UI 状态。
     private var pendingCloudTotalHint: Int = 0
     // 云端窗口接口可用性：null=未知，true=可用，false=回退 legacy 分页。
@@ -153,6 +155,13 @@ class PhotoViewModel(
         private const val MAX_WINDOW_REQUEST_SIZE = 180
         // 多个窗口连续返回时，合并一次 UI 重建。
         private const val GALLERY_REBUILD_DEBOUNCE_MS = 90L
+        // 先加载可见区后，再向上下各扩 4 页做预取。
+        private const val WINDOW_PREFETCH_PAGES_EACH_SIDE = 4
+        // 轻微延迟扩窗请求，优先保障当前屏幕缩略图先发起。
+        private const val WINDOW_PREFETCH_DELAY_MS = 100L
+        // 扩窗前轮询可见区是否已完成加载：轮询步长与最长等待时长。
+        private const val WINDOW_PREFETCH_WAIT_STEP_MS = 40L
+        private const val WINDOW_PREFETCH_MAX_WAIT_MS = 520L
     }
 
     var uiState by mutableStateOf(PhotoUiState())
@@ -203,6 +212,7 @@ class PhotoViewModel(
         if (uiState.loading) return
         if (!uiState.isLoggedIn) {
             galleryRebuildJob?.cancel()
+            cloudWindowPrefetchJob?.cancel()
             pendingCloudTotalHint = 0
             cloudPhotoCache.clear()
             cloudIndexCache.clear()
@@ -267,6 +277,7 @@ class PhotoViewModel(
         }
         viewModelScope.launch {
             galleryRebuildJob?.cancel()
+            cloudWindowPrefetchJob?.cancel()
             pendingCloudTotalHint = 0
             supportsWindowApi = null
             // 以索引为准重建：刷新时清空云端窗口缓存，后续由可见区间按需补齐。
@@ -402,12 +413,35 @@ class PhotoViewModel(
         val safeEnd = endIndex.coerceIn(0L, (total - 1).toLong())
         val normalizedStart = minOf(safeStart, safeEnd)
         val normalizedEnd = maxOf(safeStart, safeEnd)
+        val visibleRange = normalizedStart..normalizedEnd
 
-        // 预取上下窗口，减少快速滚动时的空白占位闪烁。
-        val prefetch = (uiState.pageSize.coerceAtLeast(1) * 2).toLong()
+        // 第一优先级：先请求当前可见区，确保屏幕内缩略图优先加载。
+        requestCloudWindowRange(visibleRange)
+
+        // 第二优先级：延迟扩窗预取，提升停滚后的连续浏览体验。
+        val prefetch = (uiState.pageSize.coerceAtLeast(1) * WINDOW_PREFETCH_PAGES_EACH_SIDE).toLong()
         val requestStart = (normalizedStart - prefetch).coerceAtLeast(0L)
         val requestEnd = (normalizedEnd + prefetch).coerceAtMost((total - 1).toLong())
-        requestCloudWindowRange(requestStart..requestEnd)
+        val expandedRange = requestStart..requestEnd
+        if (expandedRange == visibleRange) return
+
+        cloudWindowPrefetchJob?.cancel()
+        cloudWindowPrefetchJob = viewModelScope.launch {
+            delay(WINDOW_PREFETCH_DELAY_MS)
+            if (!uiState.isLoggedIn || uiState.loading || uiState.pullRefreshing) return@launch
+            // 优先确保可见区先落库；若可见区仍在请求中，则短暂等待，避免扩窗和首屏可见争抢并发。
+            var waitedMs = 0L
+            while (
+                waitedMs < WINDOW_PREFETCH_MAX_WAIT_MS &&
+                !isRangeFullyLoaded(visibleRange) &&
+                hasInflightOverlap(visibleRange)
+            ) {
+                delay(WINDOW_PREFETCH_WAIT_STEP_MS)
+                waitedMs += WINDOW_PREFETCH_WAIT_STEP_MS
+                if (!uiState.isLoggedIn || uiState.loading || uiState.pullRefreshing) return@launch
+            }
+            requestCloudWindowRange(expandedRange)
+        }
     }
 
     private fun requestCloudWindowRange(range: LongRange) {
@@ -1627,6 +1661,33 @@ class PhotoViewModel(
         val merged = mergeRanges(ranges)
         ranges.clear()
         ranges.addAll(merged)
+    }
+
+    /**
+     * 判断目标区间是否已被 loadedCloudRanges 完整覆盖。
+     */
+    private fun isRangeFullyLoaded(target: LongRange): Boolean {
+        if (target.isEmpty()) return true
+        val mergedLoaded = mergeRanges(loadedCloudRanges)
+        if (mergedLoaded.isEmpty()) return false
+        var cursor = target.first
+        mergedLoaded.forEach { loaded ->
+            if (loaded.last < cursor) return@forEach
+            if (loaded.first > cursor) return false
+            cursor = loaded.last + 1L
+            if (cursor > target.last) return true
+        }
+        return cursor > target.last
+    }
+
+    /**
+     * 判断目标区间是否与正在请求中的区间有交集。
+     */
+    private fun hasInflightOverlap(target: LongRange): Boolean {
+        if (target.isEmpty()) return false
+        return inflightCloudRanges.any { inflight ->
+            inflight.first <= target.last && inflight.last >= target.first
+        }
     }
 
     /**
