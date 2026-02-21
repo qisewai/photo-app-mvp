@@ -313,7 +313,7 @@ function PhotoWallImpl({
   }, [hasNextPage, isFetchingNextPage, rowHeight, rowVirtualizer, scrollTop, viewportHeight]);
 
   if (photos.length === 0) {
-    return <div className="photo-empty">暂无图片，先执行一次目录扫描。</div>;
+    return <div className="photo-empty">暂无媒体文件，先执行一次目录扫描。</div>;
   }
 
   return (

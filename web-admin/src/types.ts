@@ -22,7 +22,7 @@ export interface HeicToolStatusResponse {
 
 export interface ScanResponse {
   scanned_files: number; // 扫描到的总文件数
-  image_files: number; // 识别出的图片文件数
+  media_files: number; // 识别出的媒体文件数
 }
 
 export interface ScanJobItem {
@@ -36,7 +36,7 @@ export interface ScanJobItem {
   finished_at: number | null; // 任务结束时间（秒级时间戳）
   current_file: string | null; // 当前扫描文件
   scanned_files: number; // 已扫描文件数（含非图片）
-  image_files: number; // 已识别图片数
+  media_files: number; // 已识别媒体数
   indexed_files: number; // 新增索引文件数
   updated_files: number; // 更新索引文件数
   removed_files: number; // 删除索引文件数
@@ -52,6 +52,10 @@ export interface PhotoItem {
   file_size: number; // 文件字节大小
   modified_ts: number; // 文件修改时间（秒级时间戳）
   path: string; // 后端索引的绝对路径
+  media_type: "image" | "video"; // 媒体类型
+  duration_ms: number | null; // 视频时长（毫秒）
+  width: number | null; // 媒体宽度
+  height: number | null; // 媒体高度
 }
 
 export interface PhotoListResponse {

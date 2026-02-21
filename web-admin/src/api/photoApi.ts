@@ -61,7 +61,7 @@ export function fetchAdminPhotos(token: string, page: number, pageSize: number) 
     page: String(page),
     page_size: String(pageSize),
   });
-  return requestJson<PhotoListResponse>(`/api/v1/admin/photos?${params.toString()}`, {
+  return requestJson<PhotoListResponse>(`/api/v1/admin/media?${params.toString()}`, {
     token,
   });
 }
@@ -90,7 +90,7 @@ export function fetchAdminMapPhotos(
     query.set("zoom", params.zoom.toFixed(2));
   }
 
-  return requestJson<GeoPhotoResponse>(`/api/v1/admin/photos-map?${query.toString()}`, {
+  return requestJson<GeoPhotoResponse>(`/api/v1/admin/media-map?${query.toString()}`, {
     token,
   });
 }

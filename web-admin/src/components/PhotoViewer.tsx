@@ -7,7 +7,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { PhotoItem } from "../types";
 
@@ -36,8 +36,10 @@ export function PhotoViewer({
 }: PhotoViewerProps) {
   const [zoom, setZoom] = useState(1);
   const [useRaw, setUseRaw] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
 
   const photo = photos[index];
+  const isVideo = photo?.media_type === "video";
   const previewUrl = useMemo(() => {
     if (!photo) {
       return "";
@@ -55,6 +57,16 @@ export function PhotoViewer({
     setZoom(1);
     setUseRaw(false);
   }, [index, open]);
+
+  useEffect(() => {
+    if (open) {
+      return;
+    }
+    if (videoRef.current) {
+      // 关闭弹层时强制暂停，避免隐藏后仍有音频播放。
+      videoRef.current.pause();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) {
@@ -85,10 +97,16 @@ export function PhotoViewer({
   return (
     <Modal
       open={open}
-      onCancel={onClose}
+      onCancel={() => {
+        if (videoRef.current) {
+          videoRef.current.pause();
+        }
+        onClose();
+      }}
       footer={null}
       width="96vw"
       className="photo-viewer-modal"
+      destroyOnClose
       title={
         <div className="photo-viewer-title" title={photo.file_name}>
           {photo.file_name}
@@ -103,17 +121,29 @@ export function PhotoViewer({
           <Button icon={<ArrowRightOutlined />} onClick={() => onChangeIndex(index + 1)} disabled={!canNext}>
             下一张
           </Button>
-          <Button icon={<MinusOutlined />} onClick={() => setZoom((v) => clampZoom(v - 0.2))}>
+          <Button
+            icon={<MinusOutlined />}
+            onClick={() => setZoom((v) => clampZoom(v - 0.2))}
+            disabled={isVideo}
+          >
             缩小
           </Button>
-          <Button icon={<PlusOutlined />} onClick={() => setZoom((v) => clampZoom(v + 0.2))}>
+          <Button
+            icon={<PlusOutlined />}
+            onClick={() => setZoom((v) => clampZoom(v + 0.2))}
+            disabled={isVideo}
+          >
             放大
           </Button>
-          <Button icon={<ReloadOutlined />} onClick={() => setZoom(1)}>
+          <Button icon={<ReloadOutlined />} onClick={() => setZoom(1)} disabled={isVideo}>
             重置
           </Button>
-          <Button icon={<DownloadOutlined />} href={rawUrl} download>
-            下载原图
+          <Button
+            icon={<DownloadOutlined />}
+            href={rawUrl}
+            download
+          >
+            下载原文件
           </Button>
         </Space>
       </div>
@@ -121,18 +151,32 @@ export function PhotoViewer({
       <div
         className="photo-viewer-stage"
         onWheel={(event) => {
+          if (isVideo) {
+            return;
+          }
           event.preventDefault();
           const delta = event.deltaY > 0 ? -0.1 : 0.1;
           setZoom((v) => clampZoom(v + delta));
         }}
         onDoubleClick={() => setZoom(1)}
       >
-        <img
-          src={useRaw ? rawUrl : previewUrl}
-          alt={photo.file_name}
-          style={{ transform: `scale(${zoom})` }}
-          onError={() => setUseRaw(true)}
-        />
+        {isVideo ? (
+          <video
+            ref={videoRef}
+            src={rawUrl}
+            poster={previewUrl}
+            controls
+            preload="metadata"
+            playsInline
+          />
+        ) : (
+          <img
+            src={useRaw ? rawUrl : previewUrl}
+            alt={photo.file_name}
+            style={{ transform: `scale(${zoom})` }}
+            onError={() => setUseRaw(true)}
+          />
+        )}
       </div>
     </Modal>
   );

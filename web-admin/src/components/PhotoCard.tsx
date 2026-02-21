@@ -26,6 +26,16 @@ function PhotoCardImpl({
     [buildPreviewUrl, item.path]
   );
   const rawUrl = useMemo(() => buildRawUrl(item.path), [buildRawUrl, item.path]);
+  const isVideo = item.media_type === "video";
+  const durationLabel = useMemo(() => {
+    if (!isVideo || !item.duration_ms || item.duration_ms <= 0) {
+      return null;
+    }
+    const totalSeconds = Math.floor(item.duration_ms / 1000);
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }, [isVideo, item.duration_ms]);
 
   return (
     <article className="photo-card" onClick={() => onOpen(index)} role="button" tabIndex={0}>
@@ -37,6 +47,12 @@ function PhotoCardImpl({
           decoding="async"
           onError={() => setUseRaw(true)}
         />
+        {isVideo ? (
+          <div className="photo-card-video-badge">
+            <span>视频</span>
+            {durationLabel ? <span>{durationLabel}</span> : null}
+          </div>
+        ) : null}
       </div>
       <div className="photo-card-meta">
         <div className="photo-card-name" title={item.file_name}>

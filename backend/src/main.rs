@@ -23,6 +23,7 @@ use rand::rngs::OsRng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind, RefreshKind, System};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use walkdir::WalkDir;
@@ -74,7 +75,7 @@ struct ScanRequest {
 #[derive(Serialize)]
 struct ScanResponse {
     scanned_files: usize,
-    image_files: usize,
+    media_files: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +121,10 @@ struct PhotoItem {
     file_size: i64,
     modified_ts: i64,
     path: String,
+    media_type: String,
+    duration_ms: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -139,8 +144,8 @@ struct PhotoIndexResponse {
 
 #[derive(Serialize)]
 struct PhotoTimelineDayItem {
-    day: String,  // 日期（yyyy-MM-dd）
-    count: usize, // 当天照片数
+    day: String,                // 日期（yyyy-MM-dd）
+    count: usize,               // 当天照片数
     start_index: Option<usize>, // 该日期在全局序列中的起始索引（0=最新）
 }
 
@@ -160,6 +165,10 @@ struct PhotoWindowItem {
     file_size: i64,
     modified_ts: i64,
     path: String,
+    media_type: String,
+    duration_ms: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +230,10 @@ struct GeoPhotoItem {
     file_size: i64,
     modified_ts: i64,
     path: String,
+    media_type: String,
+    duration_ms: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
     latitude: f64,
     longitude: f64,
 }
@@ -234,12 +247,16 @@ struct GeoPhotoResponse {
 
 #[derive(Serialize)]
 struct PhotoMetaResponse {
+    media_type: String,                 // 媒体类型（image/video）
     file_name: String,                  // 文件名
-    path: String,                       // 图片路径
+    path: String,                       // 媒体路径
     file_size: i64,                     // 文件大小（字节）
     modified_ts: i64,                   // 文件修改时间（秒）
+    duration_ms: Option<i64>,           // 视频时长（毫秒）
     width: Option<u32>,                 // 图片宽度
     height: Option<u32>,                // 图片高度
+    video_codec: Option<String>,        // 视频编码
+    audio_codec: Option<String>,        // 音频编码
     make: Option<String>,               // 相机品牌
     model: Option<String>,              // 相机型号
     lens_model: Option<String>,         // 镜头型号
@@ -311,6 +328,21 @@ impl PreviewSize {
         match self {
             PreviewSize::Thumb => "thumb",
             PreviewSize::Viewer => "viewer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaKind {
+    Image,
+    Video,
+}
+
+impl MediaKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            MediaKind::Image => "image",
+            MediaKind::Video => "video",
         }
     }
 }
@@ -463,8 +495,8 @@ struct ScanJobItem {
     started_at: Option<i64>,        // 开始时间
     finished_at: Option<i64>,       // 结束时间
     current_file: Option<String>,   // 当前扫描到的文件
-    scanned_files: usize,           // 已扫描文件数（含非图片）
-    image_files: usize,             // 已识别图片数
+    scanned_files: usize,           // 已扫描文件数（含非媒体）
+    media_files: usize,             // 已识别媒体数
     indexed_files: usize,           // 新增索引文件数
     updated_files: usize,           // 更新索引文件数
     removed_files: usize,           // 删除索引文件数
@@ -489,7 +521,7 @@ struct ScanJobListQuery {
 struct ScanProgressSnapshot {
     current_file: Option<String>, // 当前扫描文件
     scanned_files: usize,         // 已扫描文件数
-    image_files: usize,           // 已识别图片数
+    media_files: usize,           // 已识别媒体数
     indexed_files: usize,         // 新增索引文件数
     updated_files: usize,         // 更新索引文件数
     removed_files: usize,         // 删除索引文件数
@@ -499,12 +531,24 @@ struct ScanProgressSnapshot {
 #[derive(Clone, Default)]
 struct ScanExecutionStats {
     scanned_files: usize, // 扫描文件总数
-    image_files: usize,   // 图片文件总数
+    media_files: usize,   // 媒体文件总数
     indexed_files: usize, // 新增索引文件数
     updated_files: usize, // 更新索引文件数
     removed_files: usize, // 删除索引文件数
     deduped_files: usize, // 去重跳过文件数
     stopped: bool,        // 是否被用户中断
+}
+
+#[derive(Clone)]
+struct MediaExtractInfo {
+    media_type: String,          // 媒体类型（image/video）
+    duration_ms: Option<i64>,    // 视频时长（毫秒）
+    width: Option<i64>,          // 媒体宽度
+    height: Option<i64>,         // 媒体高度
+    video_codec: Option<String>, // 视频编码
+    audio_codec: Option<String>, // 音频编码
+    latitude: Option<f64>,       // 图片 GPS 纬度
+    longitude: Option<f64>,      // 图片 GPS 经度
 }
 
 #[tokio::main]
@@ -588,7 +632,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/assets/*path", get(web_asset))
         .route("/health", get(health))
         .route("/api/v1/scan", post(scan_photos))
-        .route("/api/v1/photos", get(list_photos))
+        .route("/api/v1/media", get(list_photos))
         .route("/api/v1/raw", get(get_raw_photo))
         .route("/api/v1/admin/login", post(admin_login))
         .route("/api/v1/admin/me", get(admin_me))
@@ -606,20 +650,17 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/admin/scan-jobs/:id/stop",
             post(admin_stop_scan_job),
         )
-        .route("/api/v1/admin/photos", get(admin_list_photos))
-        .route("/api/v1/admin/photos-index", get(admin_list_photos_index))
-        .route("/api/v1/admin/photos-window", get(admin_list_photos_window))
-        .route(
-            "/api/v1/admin/photos-day-index",
-            get(admin_photos_day_index),
-        )
-        .route("/api/v1/admin/photos-timeline", get(admin_photos_timeline))
-        .route("/api/v1/admin/photos-map", get(admin_list_map_photos))
+        .route("/api/v1/admin/media", get(admin_list_photos))
+        .route("/api/v1/admin/media-index", get(admin_list_photos_index))
+        .route("/api/v1/admin/media-window", get(admin_list_photos_window))
+        .route("/api/v1/admin/media-day-index", get(admin_photos_day_index))
+        .route("/api/v1/admin/media-timeline", get(admin_photos_timeline))
+        .route("/api/v1/admin/media-map", get(admin_list_map_photos))
         .route("/api/v1/admin/albums/roots", get(admin_list_album_roots))
         .route("/api/v1/admin/albums/folder", get(admin_get_album_folder))
         .route("/api/v1/admin/raw", get(admin_get_raw_photo))
         .route("/api/v1/admin/preview", get(admin_get_preview_photo))
-        .route("/api/v1/admin/photo-meta", get(admin_get_photo_meta))
+        .route("/api/v1/admin/media-meta", get(admin_get_photo_meta))
         .route(
             "/api/v1/admin/roots",
             get(admin_list_roots).post(admin_add_root),
@@ -1299,7 +1340,7 @@ async fn admin_list_map_photos(
         )?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, file_size, modified_ts, path, latitude, longitude
+            "SELECT id, file_name, file_size, modified_ts, path, media_type, duration_ms, width, height, latitude, longitude
              FROM photos
              WHERE user_id = ?1
                AND latitude IS NOT NULL
@@ -1319,8 +1360,12 @@ async fn admin_list_map_photos(
                     file_size: row.get(2)?,
                     modified_ts: row.get(3)?,
                     path: row.get(4)?,
-                    latitude: row.get(5)?,
-                    longitude: row.get(6)?,
+                    media_type: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    width: row.get(7)?,
+                    height: row.get(8)?,
+                    latitude: row.get(9)?,
+                    longitude: row.get(10)?,
                 })
             },
         )?;
@@ -1440,7 +1485,7 @@ async fn admin_get_album_folder(
         );
 
         let mut stmt = conn.prepare(
-            "SELECT id, path, file_name, file_size, modified_ts
+            "SELECT id, path, file_name, file_size, modified_ts, media_type, duration_ms, width, height
              FROM photo_sources
              WHERE user_id = ?1
                AND root_id = ?2
@@ -1457,6 +1502,10 @@ async fn admin_get_album_folder(
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                 ))
             },
         )?;
@@ -1474,7 +1523,7 @@ async fn admin_get_album_folder(
         let mut direct_photos = Vec::<PhotoItem>::new();
 
         for row in rows {
-            let (id, path, file_name, file_size, modified_ts) = row?;
+            let (id, path, file_name, file_size, modified_ts, media_type, duration_ms, width, height) = row?;
             let photo_path = PathBuf::from(&path);
             let rel_to_current = match photo_path.strip_prefix(&current_abs) {
                 Ok(value) => value,
@@ -1498,6 +1547,10 @@ async fn admin_get_album_folder(
                     file_size,
                     modified_ts,
                     path,
+                    media_type,
+                    duration_ms,
+                    width,
+                    height,
                 });
             } else {
                 let child_name = components[0].clone();
@@ -1638,6 +1691,8 @@ async fn admin_get_photo_meta(
 
     let response = tokio::task::spawn_blocking(move || {
         let metadata = std::fs::metadata(&canonical_file)?;
+        let media_kind =
+            detect_media_kind(&canonical_file).ok_or_else(|| anyhow!("不支持的媒体格式"))?;
         let file_name = canonical_file
             .file_name()
             .and_then(|name| name.to_str())
@@ -1650,6 +1705,9 @@ async fn admin_get_photo_meta(
             .map(|value| value.as_secs() as i64)
             .unwrap_or(0);
         let file_size = metadata.len() as i64;
+        let mut duration_ms: Option<i64> = None;
+        let mut video_codec: Option<String> = None;
+        let mut audio_codec: Option<String> = None;
 
         let mut width: Option<u32> = None;
         let mut height: Option<u32> = None;
@@ -1666,37 +1724,54 @@ async fn admin_get_photo_meta(
         let mut latitude: Option<f64> = None;
         let mut longitude: Option<f64> = None;
 
-        if let Ok(file) = std::fs::File::open(&canonical_file) {
-            let mut reader = BufReader::new(file);
-            if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
-                width = exif_u32(&exif, exif::Tag::PixelXDimension)
-                    .or_else(|| exif_u32(&exif, exif::Tag::ImageWidth));
-                height = exif_u32(&exif, exif::Tag::PixelYDimension)
-                    .or_else(|| exif_u32(&exif, exif::Tag::ImageLength));
-                make = exif_text(&exif, exif::Tag::Make);
-                model = exif_text(&exif, exif::Tag::Model);
-                lens_model = exif_text(&exif, exif::Tag::LensModel);
-                date_time_original = exif_text(&exif, exif::Tag::DateTimeOriginal);
-                f_number = exif_text(&exif, exif::Tag::FNumber);
-                exposure_time = exif_text(&exif, exif::Tag::ExposureTime);
-                iso = exif_u32(&exif, exif::Tag::PhotographicSensitivity)
-                    .or_else(|| exif_u32(&exif, exif::Tag::ISOSpeed));
-                focal_length = exif_text(&exif, exif::Tag::FocalLength);
-                orientation = exif_text(&exif, exif::Tag::Orientation);
-                software = exif_text(&exif, exif::Tag::Software);
-                let gps = exif_gps(&exif);
-                latitude = gps.map(|value| value.0);
-                longitude = gps.map(|value| value.1);
+        match media_kind {
+            MediaKind::Image => {
+                if let Ok(file) = std::fs::File::open(&canonical_file) {
+                    let mut reader = BufReader::new(file);
+                    if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+                        width = exif_u32(&exif, exif::Tag::PixelXDimension)
+                            .or_else(|| exif_u32(&exif, exif::Tag::ImageWidth));
+                        height = exif_u32(&exif, exif::Tag::PixelYDimension)
+                            .or_else(|| exif_u32(&exif, exif::Tag::ImageLength));
+                        make = exif_text(&exif, exif::Tag::Make);
+                        model = exif_text(&exif, exif::Tag::Model);
+                        lens_model = exif_text(&exif, exif::Tag::LensModel);
+                        date_time_original = exif_text(&exif, exif::Tag::DateTimeOriginal);
+                        f_number = exif_text(&exif, exif::Tag::FNumber);
+                        exposure_time = exif_text(&exif, exif::Tag::ExposureTime);
+                        iso = exif_u32(&exif, exif::Tag::PhotographicSensitivity)
+                            .or_else(|| exif_u32(&exif, exif::Tag::ISOSpeed));
+                        focal_length = exif_text(&exif, exif::Tag::FocalLength);
+                        orientation = exif_text(&exif, exif::Tag::Orientation);
+                        software = exif_text(&exif, exif::Tag::Software);
+                        let gps = exif_gps(&exif);
+                        latitude = gps.map(|value| value.0);
+                        longitude = gps.map(|value| value.1);
+                    }
+                }
+            }
+            MediaKind::Video => {
+                if let Ok(video_meta) = extract_video_metadata(&canonical_file) {
+                    duration_ms = video_meta.duration_ms;
+                    width = video_meta.width.and_then(|v| u32::try_from(v).ok());
+                    height = video_meta.height.and_then(|v| u32::try_from(v).ok());
+                    video_codec = video_meta.video_codec;
+                    audio_codec = video_meta.audio_codec;
+                }
             }
         }
 
         Ok::<PhotoMetaResponse, anyhow::Error>(PhotoMetaResponse {
+            media_type: media_kind.as_str().to_string(),
             file_name,
             path: canonical_file.to_string_lossy().to_string(),
             file_size,
             modified_ts,
+            duration_ms,
             width,
             height,
+            video_codec,
+            audio_codec,
             make,
             model,
             lens_model,
@@ -2239,7 +2314,7 @@ async fn start_scan_job_for_user(
         finished_at: None,
         current_file: None,
         scanned_files: 0,
-        image_files: 0,
+        media_files: 0,
         indexed_files: 0,
         updated_files: 0,
         removed_files: 0,
@@ -2300,7 +2375,7 @@ async fn start_scan_job_for_user(
                         if let Some(item) = runtime.jobs.get_mut(&progress_job_id) {
                             item.current_file = snapshot.current_file.clone();
                             item.scanned_files = snapshot.scanned_files;
-                            item.image_files = snapshot.image_files;
+                            item.media_files = snapshot.media_files;
                             item.indexed_files = snapshot.indexed_files;
                             item.updated_files = snapshot.updated_files;
                             item.removed_files = snapshot.removed_files;
@@ -2335,7 +2410,7 @@ async fn start_scan_job_for_user(
                             "success".to_string()
                         };
                         item.scanned_files = stats.scanned_files;
-                        item.image_files = stats.image_files;
+                        item.media_files = stats.media_files;
                         item.indexed_files = stats.indexed_files;
                         item.updated_files = stats.updated_files;
                         item.removed_files = stats.removed_files;
@@ -2368,7 +2443,7 @@ async fn run_scan_for_user(
     if targets.is_empty() {
         return Ok(ScanResponse {
             scanned_files: 0,
-            image_files: 0,
+            media_files: 0,
         });
     }
 
@@ -2376,7 +2451,7 @@ async fn run_scan_for_user(
     let result = tokio::task::spawn_blocking(move || {
         scan_and_upsert(&db_path, user_id, &targets).map(|stats| ScanResponse {
             scanned_files: stats.scanned_files,
-            image_files: stats.image_files,
+            media_files: stats.media_files,
         })
     })
     .await
@@ -2583,7 +2658,7 @@ async fn list_photos_core(
         }
 
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, file_size, modified_ts, path
+            "SELECT id, file_name, file_size, modified_ts, path, media_type, duration_ms, width, height
              FROM photos
              WHERE user_id = ?1
              ORDER BY modified_ts DESC, id DESC
@@ -2599,6 +2674,10 @@ async fn list_photos_core(
                     file_size: row.get(2)?,
                     modified_ts: row.get(3)?,
                     path: row.get(4)?,
+                    media_type: row.get(5)?,
+                    duration_ms: row.get(6)?,
+                    width: row.get(7)?,
+                    height: row.get(8)?,
                 })
             },
         )?;
@@ -2649,7 +2728,7 @@ async fn list_photos_index_core(
         )?;
 
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, file_size, modified_ts, path
+            "SELECT id, file_name, file_size, modified_ts, path, media_type, duration_ms, width, height
              FROM photos
              WHERE user_id = ?1
              ORDER BY modified_ts DESC, id DESC
@@ -2663,6 +2742,10 @@ async fn list_photos_index_core(
                 file_size: row.get(2)?,
                 modified_ts: row.get(3)?,
                 path: row.get(4)?,
+                media_type: row.get(5)?,
+                duration_ms: row.get(6)?,
+                width: row.get(7)?,
+                height: row.get(8)?,
             })
         })?;
 
@@ -2723,7 +2806,7 @@ async fn list_photos_window_core(
 
         let safe_start = start.clamp(0, total - 1);
         let mut stmt = conn.prepare(
-            "SELECT id, file_name, file_size, modified_ts, path
+            "SELECT id, file_name, file_size, modified_ts, path, media_type, duration_ms, width, height
              FROM photos
              WHERE user_id = ?1
              ORDER BY modified_ts DESC, id DESC
@@ -2737,6 +2820,10 @@ async fn list_photos_window_core(
                 file_size: row.get(2)?,
                 modified_ts: row.get(3)?,
                 path: row.get(4)?,
+                media_type: row.get(5)?,
+                duration_ms: row.get(6)?,
+                width: row.get(7)?,
+                height: row.get(8)?,
             })
         })?;
 
@@ -2750,6 +2837,10 @@ async fn list_photos_window_core(
                 file_size: item.file_size,
                 modified_ts: item.modified_ts,
                 path: item.path,
+                media_type: item.media_type,
+                duration_ms: item.duration_ms,
+                width: item.width,
+                height: item.height,
             });
         }
 
@@ -2881,6 +2972,57 @@ fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+fn parse_http_byte_range(raw: Option<&str>, file_len: u64) -> Result<Option<(u64, u64)>, String> {
+    let Some(raw_range) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if file_len == 0 {
+        return Err("空文件不支持 Range 请求".to_string());
+    }
+    let Some(spec) = raw_range.strip_prefix("bytes=") else {
+        return Err("仅支持 bytes Range".to_string());
+    };
+    if spec.contains(',') {
+        return Err("暂不支持多段 Range".to_string());
+    }
+    let Some((start_raw, end_raw)) = spec.split_once('-') else {
+        return Err("Range 格式无效".to_string());
+    };
+
+    if start_raw.is_empty() {
+        let suffix = end_raw
+            .parse::<u64>()
+            .map_err(|_| "Range 后缀长度无效".to_string())?;
+        if suffix == 0 {
+            return Err("Range 后缀长度必须大于 0".to_string());
+        }
+        let size = suffix.min(file_len);
+        let start = file_len - size;
+        let end = file_len - 1;
+        return Ok(Some((start, end)));
+    }
+
+    let start = start_raw
+        .parse::<u64>()
+        .map_err(|_| "Range 起始位置无效".to_string())?;
+    if start >= file_len {
+        return Err("Range 起始位置超出文件长度".to_string());
+    }
+
+    let end = if end_raw.is_empty() {
+        file_len - 1
+    } else {
+        end_raw
+            .parse::<u64>()
+            .map_err(|_| "Range 结束位置无效".to_string())?
+            .min(file_len - 1)
+    };
+    if end < start {
+        return Err("Range 结束位置不能小于起始位置".to_string());
+    }
+    Ok(Some((start, end)))
+}
+
 async fn read_raw_photo(
     state: &AppState,
     user_id: i64,
@@ -2895,8 +3037,60 @@ async fn read_raw_photo(
         )
     })?;
     let etag = build_file_etag(&canonical_file, &metadata, "raw");
-    if is_not_modified(request_headers, &etag) {
+    let range_header = request_headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+
+    if range_header.is_none() && is_not_modified(request_headers, &etag) {
         return Ok(build_not_modified_response(&etag));
+    }
+
+    let mime = mime_guess::from_path(&canonical_file).first_or_octet_stream();
+    let file_len = metadata.len();
+    let requested_range = parse_http_byte_range(range_header, file_len)
+        .map_err(|message| (StatusCode::RANGE_NOT_SATISFIABLE, message))?;
+
+    if let Some((start, end)) = requested_range {
+        let mut file = tokio::fs::File::open(&canonical_file).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("打开文件失败: {e}"),
+            )
+        })?;
+        file.seek(SeekFrom::Start(start)).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("定位文件失败: {e}"),
+            )
+        })?;
+        let size = end.saturating_sub(start).saturating_add(1);
+        let mut bytes = vec![0u8; size as usize];
+        file.read_exact(&mut bytes).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取分段文件失败: {e}"),
+            )
+        })?;
+
+        let mut response = (StatusCode::PARTIAL_CONTENT, bytes).into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(mime.as_ref())
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        );
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        headers.insert(
+            header::CONTENT_RANGE,
+            HeaderValue::from_str(&format!("bytes {start}-{end}/{file_len}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("bytes */*")),
+        );
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&size.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+        );
+        return Ok(attach_image_cache_headers(response, &etag));
     }
 
     let bytes = tokio::fs::read(&canonical_file).await.map_err(|e| {
@@ -2905,9 +3099,10 @@ async fn read_raw_photo(
             format!("读取文件失败: {e}"),
         )
     })?;
-
-    let mime = mime_guess::from_path(&canonical_file).first_or_octet_stream();
-    let response = ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response();
+    let mut response = ([(header::CONTENT_TYPE, mime.as_ref())], bytes).into_response();
+    response
+        .headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     Ok(attach_image_cache_headers(response, &etag))
 }
 
@@ -2934,26 +3129,34 @@ async fn read_preview_photo(
     let cache_dir = state.preview_cache_dir.clone();
     let max_edge = size.max_edge();
     let cache_tag = size.cache_tag().to_string();
+    let media_kind = detect_media_kind(&canonical_file)
+        .ok_or((StatusCode::BAD_REQUEST, "不支持的媒体类型".to_string()))?;
     let _permit = acquire_preview_permit(state).await?;
 
-    // 仅使用 vipsthumbnail 生成预览图，不再回退到其他转换器。
     let preview_result = tokio::task::spawn_blocking({
         let source_file = source_file.clone();
         let cache_dir = cache_dir.clone();
         let cache_tag = cache_tag.clone();
-        move || generate_vips_preview(&source_file, &cache_dir, max_edge, &cache_tag)
+        move || match media_kind {
+            MediaKind::Image => {
+                generate_vips_preview(&source_file, &cache_dir, max_edge, &cache_tag)
+            }
+            MediaKind::Video => {
+                generate_ffmpeg_preview(&source_file, &cache_dir, max_edge, &cache_tag)
+            }
+        }
     })
     .await
     .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("vips 预览任务失败: {e}"),
+            format!("媒体预览任务失败: {e}"),
         )
     })?;
     let bytes = preview_result.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("vipsthumbnail 生成预览失败: {e}"),
+            format!("生成预览失败: {e}"),
         )
     })?;
 
@@ -3043,7 +3246,7 @@ async fn resolve_indexed_photo_path(
 
     let indexed = is_indexed_photo_path(state.db_path.clone(), user_id, canonical_text).await?;
     if !indexed {
-        return Err((StatusCode::FORBIDDEN, "图片未被索引，拒绝访问".to_string()));
+        return Err((StatusCode::FORBIDDEN, "媒体未被索引，拒绝访问".to_string()));
     }
 
     Ok(canonical)
@@ -3094,7 +3297,50 @@ fn generate_vips_preview(
     run_vips_convert(source_file, &cache_file, max_edge)
 }
 
-fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> anyhow::Result<Vec<u8>> {
+fn generate_ffmpeg_preview(
+    source_file: &Path,
+    cache_dir: &Path,
+    max_edge: u32,
+    cache_tag: &str,
+) -> anyhow::Result<Vec<u8>> {
+    std::fs::create_dir_all(cache_dir)?;
+
+    let metadata = std::fs::metadata(source_file)?;
+    let mut hasher = DefaultHasher::new();
+    "ffmpeg".hash(&mut hasher);
+    cache_tag.hash(&mut hasher);
+    max_edge.hash(&mut hasher);
+    source_file.to_string_lossy().hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata
+        .modified()
+        .ok()
+        .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+        .map(|v| v.as_secs())
+        .unwrap_or(0)
+        .hash(&mut hasher);
+    let key = hasher.finish();
+    let cache_file = resolve_absolute_path(&cache_dir.join(format!("{key:x}.jpg")))?;
+    if cache_file.exists() {
+        let cached = std::fs::read(&cache_file)?;
+        if is_valid_preview_bytes(&cached) {
+            return Ok(cached);
+        }
+        let _ = std::fs::remove_file(&cache_file);
+    }
+
+    if !command_exists("ffmpeg") {
+        return Err(anyhow!("未检测到 ffmpeg，无法生成视频封面"));
+    }
+
+    run_ffmpeg_convert(source_file, &cache_file, max_edge)
+}
+
+fn run_vips_convert(
+    source_file: &Path,
+    output_file: &Path,
+    max_edge: u32,
+) -> anyhow::Result<Vec<u8>> {
     if let Some(parent) = output_file.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -3154,20 +3400,98 @@ fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> an
     Ok(generated)
 }
 
+fn run_ffmpeg_convert(
+    source_file: &Path,
+    output_file: &Path,
+    max_edge: u32,
+) -> anyhow::Result<Vec<u8>> {
+    if let Some(parent) = output_file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        "{}.tmp-{}-{unique}.jpg",
+        output_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("preview"),
+        std::process::id()
+    );
+    let tmp_file = output_file.with_file_name(tmp_name);
+    let scale_filter = format!("{max_edge}:{max_edge}:force_original_aspect_ratio=decrease");
+    let status = Command::new("ffmpeg")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg("1")
+        .arg("-i")
+        .arg(source_file)
+        .arg("-vf")
+        .arg(format!("scale={scale_filter}"))
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-q:v")
+        .arg("4")
+        .arg("-y")
+        .arg(&tmp_file)
+        .status()
+        .with_context(|| "调用 ffmpeg 失败")?;
+
+    if !status.success() || !tmp_file.exists() {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(anyhow!("ffmpeg 执行失败，无法生成视频封面"));
+    }
+
+    let generated = std::fs::read(&tmp_file)?;
+    if !is_valid_preview_bytes(&generated) {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(anyhow!("ffmpeg 输出无效或不完整"));
+    }
+
+    if output_file.exists() {
+        if let Ok(existing) = std::fs::read(output_file) {
+            if is_valid_preview_bytes(&existing) {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Ok(existing);
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(output_file);
+    std::fs::rename(&tmp_file, output_file).or_else(|_| {
+        std::fs::write(output_file, &generated)?;
+        let _ = std::fs::remove_file(&tmp_file);
+        Ok::<(), std::io::Error>(())
+    })?;
+
+    Ok(generated)
+}
+
 fn is_valid_preview_bytes(bytes: &[u8]) -> bool {
     // 最小 JPEG 结构校验：SOI + EOI，过滤截断/坏缓存。
     if bytes.len() < 4 {
         return false;
     }
-    bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[bytes.len() - 2] == 0xFF && bytes[bytes.len() - 1] == 0xD9
+    bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+        && bytes[bytes.len() - 2] == 0xFF
+        && bytes[bytes.len() - 1] == 0xD9
 }
 
 fn available_preview_tools() -> Vec<String> {
+    let mut out = Vec::new();
     if command_exists("vipsthumbnail") {
-        vec!["vipsthumbnail".to_string()]
-    } else {
-        Vec::new()
+        out.push("vipsthumbnail".to_string());
     }
+    if command_exists("ffmpeg") {
+        out.push("ffmpeg".to_string());
+    }
+    out
 }
 
 fn command_exists(name: &str) -> bool {
@@ -3502,7 +3826,9 @@ fn refresh_user_photo_by_hash(
 ) -> anyhow::Result<()> {
     let latest_source = {
         let mut stmt = tx.prepare(
-            "SELECT path, file_name, file_size, modified_ts, latitude, longitude
+            "SELECT path, file_name, file_size, modified_ts,
+                    media_type, duration_ms, width, height, video_codec, audio_codec,
+                    latitude, longitude
              FROM photo_sources
              WHERE user_id = ?1 AND content_hash = ?2
              ORDER BY modified_ts DESC, id DESC
@@ -3514,26 +3840,54 @@ fn refresh_user_photo_by_hash(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
-                row.get::<_, Option<f64>>(4)?,
-                row.get::<_, Option<f64>>(5)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, Option<i64>>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<f64>>(10)?,
+                row.get::<_, Option<f64>>(11)?,
             ))
         })
         .optional()?
     };
 
-    if let Some((path, file_name, file_size, modified_ts, latitude, longitude)) = latest_source {
+    if let Some((
+        path,
+        file_name,
+        file_size,
+        modified_ts,
+        media_type,
+        duration_ms,
+        width,
+        height,
+        video_codec,
+        audio_codec,
+        latitude,
+        longitude,
+    )) = latest_source
+    {
         tx.execute(
             "INSERT INTO photos(
                 user_id, content_hash, path, file_name,
-                file_size, modified_ts, latitude, longitude,
+                file_size, modified_ts,
+                media_type, duration_ms, width, height, video_codec, audio_codec,
+                latitude, longitude,
                 created_at, updated_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
              ON CONFLICT(user_id, content_hash)
              DO UPDATE SET
                 path = excluded.path,
                 file_name = excluded.file_name,
                 file_size = excluded.file_size,
                 modified_ts = excluded.modified_ts,
+                media_type = excluded.media_type,
+                duration_ms = excluded.duration_ms,
+                width = excluded.width,
+                height = excluded.height,
+                video_codec = excluded.video_codec,
+                audio_codec = excluded.audio_codec,
                 latitude = excluded.latitude,
                 longitude = excluded.longitude,
                 updated_at = excluded.updated_at",
@@ -3544,6 +3898,12 @@ fn refresh_user_photo_by_hash(
                 file_name,
                 file_size,
                 modified_ts,
+                media_type,
+                duration_ms,
+                width,
+                height,
+                video_codec,
+                audio_codec,
                 latitude,
                 longitude,
                 now
@@ -3589,10 +3949,8 @@ fn ingest_uploaded_photo(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let modified_ts = modified_ts_override.unwrap_or(modified_ts_fs);
-
-    let gps = extract_photo_gps(&canonical_file);
-    let latitude = gps.map(|value| value.0);
-    let longitude = gps.map(|value| value.1);
+    let media_info =
+        extract_media_info(&canonical_file).ok_or_else(|| anyhow!("暂不支持该媒体格式"))?;
     let content_hash = compute_content_hash(&canonical_file)?;
 
     let old_hash: Option<String> = {
@@ -3608,15 +3966,23 @@ fn ingest_uploaded_photo(
     tx.execute(
         "INSERT INTO photo_sources(
             user_id, root_id, path, content_hash,
-            file_name, file_size, modified_ts, latitude, longitude,
+            file_name, file_size, modified_ts,
+            media_type, duration_ms, width, height, video_codec, audio_codec,
+            latitude, longitude,
             last_seen_ts, created_at, updated_at
-         ) VALUES(?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)
+         ) VALUES(?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?15)
          ON CONFLICT(user_id, path)
          DO UPDATE SET
             content_hash = excluded.content_hash,
             file_name = excluded.file_name,
             file_size = excluded.file_size,
             modified_ts = excluded.modified_ts,
+            media_type = excluded.media_type,
+            duration_ms = excluded.duration_ms,
+            width = excluded.width,
+            height = excluded.height,
+            video_codec = excluded.video_codec,
+            audio_codec = excluded.audio_codec,
             latitude = excluded.latitude,
             longitude = excluded.longitude,
             last_seen_ts = excluded.last_seen_ts,
@@ -3628,8 +3994,14 @@ fn ingest_uploaded_photo(
             &file_name,
             file_size,
             modified_ts,
-            latitude,
-            longitude,
+            &media_info.media_type,
+            media_info.duration_ms,
+            media_info.width,
+            media_info.height,
+            media_info.video_codec.clone(),
+            media_info.audio_codec.clone(),
+            media_info.latitude,
+            media_info.longitude,
             now,
         ],
     )?;
@@ -3740,6 +4112,12 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
             file_name TEXT NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'image',
+            duration_ms INTEGER,
+            width INTEGER,
+            height INTEGER,
+            video_codec TEXT,
+            audio_codec TEXT,
             latitude REAL,
             longitude REAL,
             last_seen_ts INTEGER NOT NULL,
@@ -3758,6 +4136,12 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
             file_name TEXT NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
+            media_type TEXT NOT NULL DEFAULT 'image',
+            duration_ms INTEGER,
+            width INTEGER,
+            height INTEGER,
+            video_codec TEXT,
+            audio_codec TEXT,
             latitude REAL,
             longitude REAL,
             created_at INTEGER NOT NULL,
@@ -3797,6 +4181,9 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_photos_user_modified
             ON photos(user_id, modified_ts DESC, id DESC);
 
+        CREATE INDEX IF NOT EXISTS idx_photos_user_media_modified
+            ON photos(user_id, media_type, modified_ts DESC, id DESC);
+
         CREATE INDEX IF NOT EXISTS idx_photos_user_geo
             ON photos(user_id, latitude, longitude);
 
@@ -3810,8 +4197,30 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
 
     ensure_column(&conn, "photo_sources", "latitude", "REAL")?;
     ensure_column(&conn, "photo_sources", "longitude", "REAL")?;
+    ensure_column(
+        &conn,
+        "photo_sources",
+        "media_type",
+        "TEXT NOT NULL DEFAULT 'image'",
+    )?;
+    ensure_column(&conn, "photo_sources", "duration_ms", "INTEGER")?;
+    ensure_column(&conn, "photo_sources", "width", "INTEGER")?;
+    ensure_column(&conn, "photo_sources", "height", "INTEGER")?;
+    ensure_column(&conn, "photo_sources", "video_codec", "TEXT")?;
+    ensure_column(&conn, "photo_sources", "audio_codec", "TEXT")?;
     ensure_column(&conn, "photos", "latitude", "REAL")?;
     ensure_column(&conn, "photos", "longitude", "REAL")?;
+    ensure_column(
+        &conn,
+        "photos",
+        "media_type",
+        "TEXT NOT NULL DEFAULT 'image'",
+    )?;
+    ensure_column(&conn, "photos", "duration_ms", "INTEGER")?;
+    ensure_column(&conn, "photos", "width", "INTEGER")?;
+    ensure_column(&conn, "photos", "height", "INTEGER")?;
+    ensure_column(&conn, "photos", "video_codec", "TEXT")?;
+    ensure_column(&conn, "photos", "audio_codec", "TEXT")?;
 
     Ok(())
 }
@@ -3991,7 +4400,7 @@ where
     S: FnMut() -> bool,
 {
     let mut scanned_files = 0usize;
-    let mut image_files = 0usize;
+    let mut media_files = 0usize;
     let mut indexed_files = 0usize;
     let mut updated_files = 0usize;
     let mut removed_files = 0usize;
@@ -4033,12 +4442,12 @@ where
             scanned_files += 1;
             let path = entry.path();
 
-            if !is_supported_image(path) {
-                if scanned_files % 16 == 0 {
+            let Some(media_kind) = detect_media_kind(path) else {
+                if scanned_files.is_multiple_of(16) {
                     on_progress(ScanProgressSnapshot {
                         current_file: Some(path.to_string_lossy().to_string()),
                         scanned_files,
-                        image_files,
+                        media_files,
                         indexed_files,
                         updated_files,
                         removed_files,
@@ -4046,8 +4455,8 @@ where
                     });
                 }
                 continue;
-            }
-            image_files += 1;
+            };
+            media_files += 1;
 
             let canonical_file = match path.canonicalize() {
                 Ok(value) => value,
@@ -4075,7 +4484,9 @@ where
 
             let existing = {
                 let mut stmt = tx.prepare(
-                    "SELECT file_size, modified_ts, content_hash, latitude, longitude
+                    "SELECT file_size, modified_ts, content_hash,
+                            media_type, duration_ms, width, height, video_codec, audio_codec,
+                            latitude, longitude
                      FROM photo_sources
                      WHERE user_id = ?1 AND path = ?2",
                 )?;
@@ -4084,8 +4495,14 @@ where
                         row.get::<_, i64>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, Option<f64>>(3)?,
-                        row.get::<_, Option<f64>>(4)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<f64>>(9)?,
+                        row.get::<_, Option<f64>>(10)?,
                     ))
                 })
                 .optional()?
@@ -4093,35 +4510,81 @@ where
 
             let mut is_new_entry = false;
             let mut is_updated_entry = false;
-            let (content_hash, latitude, longitude) =
-                if let Some((old_size, old_modified, old_hash, old_lat, old_lng)) = existing {
-                    if old_size == file_size && old_modified == modified_ts {
-                        (old_hash, old_lat, old_lng)
-                    } else {
-                        is_updated_entry = true;
-                        let gps = extract_photo_gps(&canonical_file);
-                        (
-                            compute_content_hash(&canonical_file)?,
-                            gps.map(|value| value.0),
-                            gps.map(|value| value.1),
-                        )
-                    }
+            let (
+                content_hash,
+                media_type,
+                duration_ms,
+                width,
+                height,
+                video_codec,
+                audio_codec,
+                latitude,
+                longitude,
+            ) = if let Some((
+                old_size,
+                old_modified,
+                old_hash,
+                old_media_type,
+                old_duration_ms,
+                old_width,
+                old_height,
+                old_video_codec,
+                old_audio_codec,
+                old_lat,
+                old_lng,
+            )) = existing
+            {
+                if old_size == file_size && old_modified == modified_ts {
+                    (
+                        old_hash,
+                        old_media_type,
+                        old_duration_ms,
+                        old_width,
+                        old_height,
+                        old_video_codec,
+                        old_audio_codec,
+                        old_lat,
+                        old_lng,
+                    )
                 } else {
-                    is_new_entry = true;
-                    let gps = extract_photo_gps(&canonical_file);
+                    is_updated_entry = true;
+                    let info = extract_media_info_with_kind(&canonical_file, media_kind);
                     (
                         compute_content_hash(&canonical_file)?,
-                        gps.map(|value| value.0),
-                        gps.map(|value| value.1),
+                        info.media_type,
+                        info.duration_ms,
+                        info.width,
+                        info.height,
+                        info.video_codec,
+                        info.audio_codec,
+                        info.latitude,
+                        info.longitude,
                     )
-                };
+                }
+            } else {
+                is_new_entry = true;
+                let info = extract_media_info_with_kind(&canonical_file, media_kind);
+                (
+                    compute_content_hash(&canonical_file)?,
+                    info.media_type,
+                    info.duration_ms,
+                    info.width,
+                    info.height,
+                    info.video_codec,
+                    info.audio_codec,
+                    info.latitude,
+                    info.longitude,
+                )
+            };
 
             tx.execute(
                 "INSERT INTO photo_sources(
                     user_id, root_id, path, content_hash,
-                    file_name, file_size, modified_ts, latitude, longitude,
+                    file_name, file_size, modified_ts,
+                    media_type, duration_ms, width, height, video_codec, audio_codec,
+                    latitude, longitude,
                     last_seen_ts, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16, ?16)
                  ON CONFLICT(user_id, path)
                  DO UPDATE SET
                     root_id = COALESCE(excluded.root_id, photo_sources.root_id),
@@ -4129,6 +4592,12 @@ where
                     file_name = excluded.file_name,
                     file_size = excluded.file_size,
                     modified_ts = excluded.modified_ts,
+                    media_type = excluded.media_type,
+                    duration_ms = excluded.duration_ms,
+                    width = excluded.width,
+                    height = excluded.height,
+                    video_codec = excluded.video_codec,
+                    audio_codec = excluded.audio_codec,
                     latitude = excluded.latitude,
                     longitude = excluded.longitude,
                     last_seen_ts = excluded.last_seen_ts,
@@ -4141,6 +4610,12 @@ where
                     file_name,
                     file_size,
                     modified_ts,
+                    media_type,
+                    duration_ms,
+                    width,
+                    height,
+                    video_codec,
+                    audio_codec,
                     latitude,
                     longitude,
                     now,
@@ -4152,11 +4627,11 @@ where
                 updated_files += 1;
             }
 
-            if scanned_files % 8 == 0 {
+            if scanned_files.is_multiple_of(8) {
                 on_progress(ScanProgressSnapshot {
                     current_file: Some(path_text),
                     scanned_files,
-                    image_files,
+                    media_files,
                     indexed_files,
                     updated_files,
                     removed_files,
@@ -4178,7 +4653,7 @@ where
                 on_progress(ScanProgressSnapshot {
                     current_file: None,
                     scanned_files,
-                    image_files,
+                    media_files,
                     indexed_files,
                     updated_files,
                     removed_files,
@@ -4198,7 +4673,7 @@ where
 
     let final_stats = ScanExecutionStats {
         scanned_files,
-        image_files,
+        media_files,
         indexed_files,
         updated_files,
         removed_files,
@@ -4208,7 +4683,7 @@ where
     on_progress(ScanProgressSnapshot {
         current_file: None,
         scanned_files: final_stats.scanned_files,
-        image_files: final_stats.image_files,
+        media_files: final_stats.media_files,
         indexed_files: final_stats.indexed_files,
         updated_files: final_stats.updated_files,
         removed_files: final_stats.removed_files,
@@ -4230,7 +4705,9 @@ fn rebuild_user_photos(
     tx.execute("DELETE FROM photos WHERE user_id = ?1", params![user_id])?;
 
     let mut stmt = tx.prepare(
-        "SELECT content_hash, path, file_name, file_size, modified_ts, latitude, longitude
+        "SELECT content_hash, path, file_name, file_size, modified_ts,
+                media_type, duration_ms, width, height, video_codec, audio_codec,
+                latitude, longitude
          FROM photo_sources
          WHERE user_id = ?1
          ORDER BY modified_ts DESC, id DESC",
@@ -4243,15 +4720,35 @@ fn rebuild_user_photos(
             row.get::<_, String>(2)?,
             row.get::<_, i64>(3)?,
             row.get::<_, i64>(4)?,
-            row.get::<_, Option<f64>>(5)?,
-            row.get::<_, Option<f64>>(6)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+            row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, Option<f64>>(11)?,
+            row.get::<_, Option<f64>>(12)?,
         ))
     })?;
 
     let mut seen_hashes = HashSet::new();
     let mut deduped_files = 0usize;
     for row in rows {
-        let (content_hash, path, file_name, file_size, modified_ts, latitude, longitude) = row?;
+        let (
+            content_hash,
+            path,
+            file_name,
+            file_size,
+            modified_ts,
+            media_type,
+            duration_ms,
+            width,
+            height,
+            video_codec,
+            audio_codec,
+            latitude,
+            longitude,
+        ) = row?;
         if !seen_hashes.insert(content_hash.clone()) {
             deduped_files += 1;
             continue;
@@ -4260,9 +4757,11 @@ fn rebuild_user_photos(
         tx.execute(
             "INSERT INTO photos(
                 user_id, content_hash, path, file_name,
-                file_size, modified_ts, latitude, longitude,
+                file_size, modified_ts,
+                media_type, duration_ms, width, height, video_codec, audio_codec,
+                latitude, longitude,
                 created_at, updated_at
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
             params![
                 user_id,
                 content_hash,
@@ -4270,6 +4769,12 @@ fn rebuild_user_photos(
                 file_name,
                 file_size,
                 modified_ts,
+                media_type,
+                duration_ms,
+                width,
+                height,
+                video_codec,
+                audio_codec,
                 latitude,
                 longitude,
                 now,
@@ -4405,27 +4910,168 @@ fn should_keep_walk_entry(entry: &walkdir::DirEntry) -> bool {
             .unwrap_or(true);
     }
 
-    // 文件条目保留，后续再按扩展名筛选图片类型。
+    // 文件条目保留，后续再按扩展名筛选媒体类型。
     true
 }
 
-fn is_supported_image(path: &Path) -> bool {
+fn detect_media_kind(path: &Path) -> Option<MediaKind> {
     let ext = path
         .extension()
         .and_then(|v| v.to_str())
         .map(|v| v.to_ascii_lowercase());
 
-    matches!(
-        ext.as_deref(),
-        Some("jpg")
-            | Some("jpeg")
-            | Some("png")
-            | Some("webp")
-            | Some("bmp")
-            | Some("gif")
-            | Some("heic")
-            | Some("heif")
-            | Some("tif")
-            | Some("tiff")
-    )
+    match ext.as_deref() {
+        Some("jpg") | Some("jpeg") | Some("png") | Some("webp") | Some("bmp") | Some("gif")
+        | Some("heic") | Some("heif") | Some("tif") | Some("tiff") => Some(MediaKind::Image),
+        Some("mp4") | Some("mov") | Some("m4v") | Some("webm") | Some("mkv") => {
+            Some(MediaKind::Video)
+        }
+        _ => None,
+    }
+}
+
+fn extract_media_info(path: &Path) -> Option<MediaExtractInfo> {
+    let kind = detect_media_kind(path)?;
+    Some(extract_media_info_with_kind(path, kind))
+}
+
+fn extract_media_info_with_kind(path: &Path, kind: MediaKind) -> MediaExtractInfo {
+    match kind {
+        MediaKind::Image => {
+            let gps = extract_photo_gps(path);
+            let mut width = None;
+            let mut height = None;
+            if let Ok(file) = std::fs::File::open(path) {
+                let mut reader = BufReader::new(file);
+                if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
+                    width = exif_u32(&exif, exif::Tag::PixelXDimension)
+                        .or_else(|| exif_u32(&exif, exif::Tag::ImageWidth))
+                        .map(|value| value as i64);
+                    height = exif_u32(&exif, exif::Tag::PixelYDimension)
+                        .or_else(|| exif_u32(&exif, exif::Tag::ImageLength))
+                        .map(|value| value as i64);
+                }
+            }
+            MediaExtractInfo {
+                media_type: MediaKind::Image.as_str().to_string(),
+                duration_ms: None,
+                width,
+                height,
+                video_codec: None,
+                audio_codec: None,
+                latitude: gps.map(|value| value.0),
+                longitude: gps.map(|value| value.1),
+            }
+        }
+        MediaKind::Video => {
+            let meta = extract_video_metadata(path).ok();
+            MediaExtractInfo {
+                media_type: MediaKind::Video.as_str().to_string(),
+                duration_ms: meta.as_ref().and_then(|value| value.duration_ms),
+                width: meta.as_ref().and_then(|value| value.width),
+                height: meta.as_ref().and_then(|value| value.height),
+                video_codec: meta.as_ref().and_then(|value| value.video_codec.clone()),
+                audio_codec: meta.as_ref().and_then(|value| value.audio_codec.clone()),
+                latitude: None,
+                longitude: None,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VideoMetadata {
+    duration_ms: Option<i64>,
+    width: Option<i64>,
+    height: Option<i64>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+}
+
+fn extract_video_metadata(path: &Path) -> anyhow::Result<VideoMetadata> {
+    if !command_exists("ffprobe") {
+        return Err(anyhow!("未检测到 ffprobe"));
+    }
+
+    let output = Command::new("ffprobe")
+        .arg("-v")
+        .arg("error")
+        .arg("-print_format")
+        .arg("json")
+        .arg("-show_streams")
+        .arg("-show_format")
+        .arg(path)
+        .output()
+        .with_context(|| "调用 ffprobe 失败")?;
+    if !output.status.success() {
+        return Err(anyhow!("ffprobe 执行失败"));
+    }
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&output.stdout).with_context(|| "解析 ffprobe 输出失败")?;
+    let streams = payload
+        .get("streams")
+        .and_then(|value| value.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut duration_ms = None;
+    let mut width = None;
+    let mut height = None;
+    let mut video_codec = None;
+    let mut audio_codec = None;
+
+    for stream in streams {
+        let codec_type = stream.get("codec_type").and_then(|value| value.as_str());
+        if codec_type == Some("video") {
+            if video_codec.is_none() {
+                video_codec = stream
+                    .get("codec_name")
+                    .and_then(|value| value.as_str())
+                    .map(|value| value.to_string());
+            }
+            if width.is_none() {
+                width = stream.get("width").and_then(|value| value.as_i64());
+            }
+            if height.is_none() {
+                height = stream.get("height").and_then(|value| value.as_i64());
+            }
+            if duration_ms.is_none() {
+                duration_ms = parse_duration_ms_from_value(stream.get("duration"));
+            }
+        } else if codec_type == Some("audio") && audio_codec.is_none() {
+            audio_codec = stream
+                .get("codec_name")
+                .and_then(|value| value.as_str())
+                .map(|value| value.to_string());
+        }
+    }
+
+    if duration_ms.is_none() {
+        duration_ms = parse_duration_ms_from_value(
+            payload
+                .get("format")
+                .and_then(|value| value.get("duration")),
+        );
+    }
+
+    Ok(VideoMetadata {
+        duration_ms,
+        width,
+        height,
+        video_codec,
+        audio_codec,
+    })
+}
+
+fn parse_duration_ms_from_value(raw: Option<&serde_json::Value>) -> Option<i64> {
+    let value = match raw? {
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok()?,
+        serde_json::Value::Number(num) => num.as_f64()?,
+        _ => return None,
+    };
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * 1000.0).round() as i64)
 }

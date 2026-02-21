@@ -24,7 +24,7 @@ function formatDateTime(ts: number | null): string {
 }
 
 function renderJobMetrics(job: ScanJobItem): string {
-  return `扫描 ${job.scanned_files} | 图片 ${job.image_files} | 新增 ${job.indexed_files} | 更新 ${job.updated_files} | 删除 ${job.removed_files} | 去重 ${job.deduped_files}`;
+  return `扫描 ${job.scanned_files} | 媒体 ${job.media_files} | 新增 ${job.indexed_files} | 更新 ${job.updated_files} | 删除 ${job.removed_files} | 去重 ${job.deduped_files}`;
 }
 
 export function JobsPage() {

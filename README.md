@@ -36,11 +36,11 @@ cargo run
 
 - `GET /health`
 - `POST /api/v1/scan`，请求体示例：`{"root_path":"/home/ning/图片"}`
-- `GET /api/v1/photos?page=1&page_size=30`
+- `GET /api/v1/media?page=1&page_size=30`
 - `GET /api/v1/raw?path=/absolute/path/to/image.jpg`
 - `GET /api/v1/admin/preview?path=/absolute/path/to/image.heic&token=...`（缩略图/预览图，优先 JPEG）
 - `GET /api/v1/admin/heic-tools`（查看服务端可用预览工具）
-- `GET /api/v1/admin/photos-map?min_lng=...&min_lat=...&max_lng=...&max_lat=...`（地图点位查询）
+- `GET /api/v1/admin/media-map?min_lng=...&min_lat=...&max_lng=...&max_lat=...`（地图点位查询）
 
 说明：地图点位基于扫描时提取的 EXIF GPS 信息，旧数据需重新扫描后才会出现在地图上。
 

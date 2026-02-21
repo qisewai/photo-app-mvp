@@ -58,6 +58,10 @@ function toPhotoItem(item: GeoPhotoItem): PhotoItem {
     file_size: item.file_size,
     modified_ts: item.modified_ts,
     path: item.path,
+    media_type: item.media_type,
+    duration_ms: item.duration_ms,
+    width: item.width,
+    height: item.height,
   };
 }
 

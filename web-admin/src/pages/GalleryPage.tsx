@@ -10,11 +10,14 @@ import type { PhotoGroupMode } from "../types";
 
 const PAGE_SIZE = 80;
 const GROUP_MODE_KEY = "photo_group_mode";
+const CATEGORY_FILTER_KEY = "media_category_filter";
 
 interface ViewerState {
   open: boolean; // 是否显示浏览弹层
   index: number; // 当前浏览的图片索引
 }
+
+type MediaCategoryFilter = "all" | "image" | "video";
 
 function readInitialGroupMode(): PhotoGroupMode {
   const saved = localStorage.getItem(GROUP_MODE_KEY);
@@ -24,10 +27,20 @@ function readInitialGroupMode(): PhotoGroupMode {
   return "none";
 }
 
+function readInitialCategoryFilter(): MediaCategoryFilter {
+  const saved = localStorage.getItem(CATEGORY_FILTER_KEY);
+  if (saved === "image" || saved === "video") {
+    return saved;
+  }
+  return "all";
+}
+
 export function GalleryPage() {
   const { token, handleApiError } = useAdminOutletContext();
 
   const [groupMode, setGroupMode] = useState<PhotoGroupMode>(readInitialGroupMode);
+  // 图库媒体类别筛选：all / image / video
+  const [categoryFilter, setCategoryFilter] = useState<MediaCategoryFilter>(readInitialCategoryFilter);
   const [viewer, setViewer] = useState<ViewerState>({ open: false, index: 0 });
 
   const photosQuery = useInfiniteQuery({
@@ -57,6 +70,13 @@ export function GalleryPage() {
     }
     return photosQuery.data.pages.flatMap((page) => page.items);
   }, [photosQuery.data]);
+
+  const filteredPhotos = useMemo(() => {
+    if (categoryFilter === "all") {
+      return photos;
+    }
+    return photos.filter((item) => item.media_type === categoryFilter);
+  }, [categoryFilter, photos]);
 
   const buildPreviewUrl = useCallback(
     (path: string, size: "thumb" | "viewer" = "viewer") => {
@@ -90,7 +110,7 @@ export function GalleryPage() {
     setViewer({ open: true, index });
   }, []);
 
-  const currentPhoto = photos[viewer.index];
+  const currentPhoto = filteredPhotos[viewer.index];
 
   return (
     <div className="admin-page-grid">
@@ -113,8 +133,24 @@ export function GalleryPage() {
               localStorage.setItem(GROUP_MODE_KEY, next);
             }}
           />
+          <span className="label">类别</span>
+          <Select
+            className="gallery-group-select"
+            value={categoryFilter}
+            options={[
+              { label: "全部", value: "all" },
+              { label: "图片", value: "image" },
+              { label: "视频", value: "video" },
+            ]}
+            onChange={(value) => {
+              const next = value as MediaCategoryFilter;
+              setCategoryFilter(next);
+              localStorage.setItem(CATEGORY_FILTER_KEY, next);
+              setViewer((prev) => ({ ...prev, index: 0 }));
+            }}
+          />
         </div>
-        <Spin spinning={photosQuery.isLoading} tip="正在加载图片...">
+        <Spin spinning={photosQuery.isLoading} tip="正在加载媒体...">
           {photosQuery.isLoading ? (
             <div className="wall-skeleton">
               {Array.from({ length: 10 }).map((_, idx) => (
@@ -123,7 +159,7 @@ export function GalleryPage() {
             </div>
           ) : (
             <PhotoWall
-              photos={photos}
+              photos={filteredPhotos}
               groupMode={groupMode}
               buildPreviewUrl={buildPreviewUrl}
               buildRawUrl={buildRawUrl}
@@ -139,12 +175,12 @@ export function GalleryPage() {
       <PhotoViewer
         open={viewer.open}
         index={viewer.index}
-        photos={photos}
+        photos={filteredPhotos}
         buildPreviewUrl={buildPreviewUrl}
         buildRawUrl={buildRawUrl}
         onClose={() => setViewer((prev) => ({ ...prev, open: false }))}
         onChangeIndex={(next) => {
-          const clamped = Math.max(0, Math.min(photos.length - 1, next));
+          const clamped = Math.max(0, Math.min(filteredPhotos.length - 1, next));
           setViewer((prev) => ({ ...prev, index: clamped }));
         }}
       />
