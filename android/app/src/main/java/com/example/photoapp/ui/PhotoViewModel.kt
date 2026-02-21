@@ -21,9 +21,15 @@ import com.example.photoapp.data.repository.ApiException
 import com.example.photoapp.data.repository.PhotoRepository
 import com.example.photoapp.data.repository.Result
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 /**
  * 照片分组模式
@@ -46,6 +52,8 @@ data class PhotoUiState(
     val pullRefreshing: Boolean = false,
     val loadingMore: Boolean = false,
     val galleryPhotos: List<UnifiedPhotoItem> = emptyList(), // 图库统一照片流（本地+云端）
+    val galleryIndexItems: List<GalleryIndexItem> = emptyList(), // 图库全量索引（本地+云端）
+    val cloudIndexTotalPhotos: Int = 0, // 云端全量照片总数（用于 anchor_index 边界）
     val message: String = "",
     val serverUrl: String = ApiConfig.getBaseUrl().removeSuffix("/"),
     val pageSize: Int = 60,
@@ -57,6 +65,11 @@ data class PhotoUiState(
     val timelineMaxDay: String? = null, // 云端时间轴最晚日期（yyyy-MM-dd）
     val timelineDays: List<PhotoTimelineDayItem> = emptyList(), // 云端有照片的日期桶
     val timelineTotalPhotos: Int = 0, // 云端总照片数（用于滑块按“全量照片进度”定位）
+    val unifiedTimelineDays: List<UnifiedTimelineDaySlot> = emptyList(), // 连续日期槽位（本地+云端）
+    val unifiedTimelineTotalPhotos: Int = 0, // 合流索引照片总数（不去重）
+    val timelineSeeking: Boolean = false, // 滑块定位中：禁用自动分页，防止回弹
+    val timelineSeekTargetDay: String? = null, // 当前滑块定位目标日期
+    val pendingSeekCloudPhotoId: Long? = null, // 待定位的云端照片 ID（用于跳转后精确滚到目标图）
     val groupMode: GroupMode = GroupMode.DAY,
     // 相册（按文件夹）浏览状态
     val albumLoading: Boolean = false,
@@ -92,6 +105,12 @@ data class PhotoUiState(
 class PhotoViewModel(
     application: Application
 ) : AndroidViewModel(application) {
+    // 云端按天索引缓存条目：用于日期合流与占位索引映射。
+    private data class CloudDayBucket(
+        val count: Int, // 当天云端照片数
+        val startIndex: Long? // 当天云端首张全局索引（0=最新）
+    )
+
     // 页面请求方向：用于同一 fetch 方法处理“重置/向旧分页/向新分页/按日期跳转”。
     private enum class PageLoadDirection {
         RESET,
@@ -108,10 +127,33 @@ class PhotoViewModel(
     private val repository = PhotoRepository()
     // 云端照片缓存：分页拉取后累积
     private val cloudPhotoCache = mutableListOf<PhotoItem>()
+    // 云端全量轻量索引缓存：用于构建稳定滑块坐标系
+    private val cloudIndexCache = mutableListOf<PhotoItem>()
+    // 云端按天计数缓存：用于构建连续日期滑块
+    private val cloudDayCountCache = linkedMapOf<String, CloudDayBucket>()
+    // 云端照片全局序号：0=最新。用于滑块被动跟随时精确定位，避免按“日期桶起点”回弹。
+    private val cloudGlobalIndexById = linkedMapOf<Long, Long>()
+    // 已完成加载的全局索引区间（含端点），用于按需加载去重。
+    private val loadedCloudRanges = mutableListOf<LongRange>()
+    // 正在请求中的全局索引区间（含端点），用于避免重复并发请求。
+    private val inflightCloudRanges = mutableListOf<LongRange>()
     // 本地照片缓存：每次 refresh 重建
     private val localPhotoCache = mutableListOf<LocalPhotoItem>()
     // 图库请求版本号：用于让新的跳转/分页请求覆盖旧请求，避免结果乱序回写。
     private var galleryRequestVersion: Long = 0L
+    // 云端窗口回包后延迟合并 UI，避免高频回包引发频繁全量重建。
+    private var galleryRebuildJob: Job? = null
+    // 累积的云端总数提示，批量回写到 UI 状态。
+    private var pendingCloudTotalHint: Int = 0
+    // 云端窗口接口可用性：null=未知，true=可用，false=回退 legacy 分页。
+    private var supportsWindowApi: Boolean? = null
+
+    companion object {
+        // 单次窗口请求上限：控制中低端机回包处理峰值，避免一次回包过大导致掉帧。
+        private const val MAX_WINDOW_REQUEST_SIZE = 180
+        // 多个窗口连续返回时，合并一次 UI 重建。
+        private const val GALLERY_REBUILD_DEBOUNCE_MS = 90L
+    }
 
     var uiState by mutableStateOf(PhotoUiState())
         private set
@@ -160,13 +202,22 @@ class PhotoViewModel(
     fun refresh(isPullRefresh: Boolean) {
         if (uiState.loading) return
         if (!uiState.isLoggedIn) {
+            galleryRebuildJob?.cancel()
+            pendingCloudTotalHint = 0
             cloudPhotoCache.clear()
+            cloudIndexCache.clear()
+            cloudDayCountCache.clear()
+            cloudGlobalIndexById.clear()
+            loadedCloudRanges.clear()
+            inflightCloudRanges.clear()
             localPhotoCache.clear()
             uiState = uiState.copy(
                 loading = false,
                 pullRefreshing = false,
                 loadingMore = false,
                 galleryPhotos = emptyList(),
+                galleryIndexItems = emptyList(),
+                cloudIndexTotalPhotos = 0,
                 nextPage = 1,
                 prevPage = 0,
                 hasMore = true,
@@ -175,39 +226,132 @@ class PhotoViewModel(
                 timelineMaxDay = null,
                 timelineDays = emptyList(),
                 timelineTotalPhotos = 0,
+                unifiedTimelineDays = emptyList(),
+                unifiedTimelineTotalPhotos = 0,
+                timelineSeeking = false,
+                timelineSeekTargetDay = null,
+                pendingSeekCloudPhotoId = null,
                 message = "请先登录后查看图库"
             )
             return
         }
 
-        if (isPullRefresh && uiState.galleryPhotos.isNotEmpty()) {
-            // 下拉刷新时保留当前内容，仅展示顶部刷新动画。
-            uiState = uiState.copy(
+        uiState = if (isPullRefresh && uiState.galleryPhotos.isNotEmpty()) {
+            // 下拉刷新：保留当前网格，显示下拉刷新动画。
+            uiState.copy(
                 loading = false,
                 pullRefreshing = true,
                 loadingMore = false,
-                nextPage = 1,
-                prevPage = 0,
-                hasMore = true,
-                hasMoreNewer = false,
+                timelineSeeking = false,
+                timelineSeekTargetDay = null,
+                pendingSeekCloudPhotoId = null,
                 message = ""
             )
         } else {
-            uiState = uiState.copy(
+            uiState.copy(
                 loading = true,
                 pullRefreshing = false,
                 loadingMore = false,
                 galleryPhotos = emptyList(),
+                galleryIndexItems = emptyList(),
+                cloudIndexTotalPhotos = 0,
                 nextPage = 1,
                 prevPage = 0,
-                hasMore = true,
+                hasMore = false,
                 hasMoreNewer = false,
+                timelineSeeking = false,
+                timelineSeekTargetDay = null,
+                pendingSeekCloudPhotoId = null,
                 message = ""
             )
         }
         viewModelScope.launch {
+            galleryRebuildJob?.cancel()
+            pendingCloudTotalHint = 0
+            supportsWindowApi = null
+            // 以索引为准重建：刷新时清空云端窗口缓存，后续由可见区间按需补齐。
+            cloudPhotoCache.clear()
+            cloudGlobalIndexById.clear()
+            loadedCloudRanges.clear()
+            inflightCloudRanges.clear()
             refreshLocalGalleryCache()
-            loadGalleryTimeline()
+            refreshCloudDayIndexCache()
+            if (!uiState.isLoggedIn) return@launch
+            rebuildUnifiedTimelineDays()
+            val hasCloudTimeline = uiState.timelineTotalPhotos > 0 || cloudDayCountCache.isNotEmpty()
+            if (!hasCloudTimeline) {
+                // 兼容旧后端：时间轴接口不可用时，至少先拉一页，避免图库完全空白。
+                fetchPage(
+                    page = 1,
+                    initialLoad = !isPullRefresh,
+                    resetCache = true,
+                    direction = PageLoadDirection.RESET
+                )
+                return@launch
+            }
+            val cloudSlotsWithIndex = uiState.unifiedTimelineDays
+                .asSequence()
+                .filter { slot ->
+                    slot.cloudCount > 0 && slot.cloudStartIndex != null
+                }
+                .toList()
+            if (cloudSlotsWithIndex.isEmpty()) {
+                // 时间轴有数据但缺少可定位索引时，回退旧分页以保证首屏可见。
+                fetchPage(
+                    page = 1,
+                    initialLoad = !isPullRefresh,
+                    resetCache = true,
+                    direction = PageLoadDirection.RESET
+                )
+                return@launch
+            }
+            uiState = uiState.copy(
+                loading = false,
+                pullRefreshing = false,
+                loadingMore = false,
+                galleryPhotos = buildUnifiedGalleryPhotos(),
+                timelineSeeking = false,
+                timelineSeekTargetDay = null,
+                pendingSeekCloudPhotoId = null,
+                message = ""
+            )
+            val firstCloudSlot = cloudSlotsWithIndex.first()
+            val startIndex = firstCloudSlot.cloudStartIndex ?: return@launch
+            val preloadCount = minOf(
+                firstCloudSlot.cloudCount.coerceAtLeast(1),
+                uiState.pageSize.coerceAtLeast(1) * 2
+            )
+            // 首屏主动预取，避免依赖可见区回调才能触发首次云端加载。
+            ensureCloudWindowForRange(
+                startIndex = startIndex,
+                endIndex = startIndex + preloadCount.toLong() - 1L
+            )
+            // 保底：窗口链路异常时，回退到传统首页请求，避免图库一直空白。
+            scheduleInitialCloudBootstrapFallback(isPullRefresh)
+        }
+    }
+
+    /**
+     * 首屏保底加载：
+     * - 目标：当 day-index/窗口链路没有及时产出照片时，自动回退一页列表，避免“Web 有图、App 空白”。
+     * - 触发条件：当前无任何可见照片、云端总量>0、且没有进行中的窗口请求。
+     */
+    private fun scheduleInitialCloudBootstrapFallback(isPullRefresh: Boolean) {
+        viewModelScope.launch {
+            delay(1200)
+            if (!uiState.isLoggedIn) return@launch
+            if (uiState.loading || uiState.pullRefreshing) return@launch
+            if (uiState.galleryPhotos.isNotEmpty()) return@launch
+
+            val cloudTotal = uiState.timelineTotalPhotos.coerceAtLeast(uiState.cloudIndexTotalPhotos)
+            if (cloudTotal <= 0) return@launch
+            if (inflightCloudRanges.isNotEmpty()) return@launch
+
+            if (cloudPhotoCache.isNotEmpty()) {
+                uiState = uiState.copy(galleryPhotos = buildUnifiedGalleryPhotos())
+                return@launch
+            }
+
             fetchPage(
                 page = 1,
                 initialLoad = !isPullRefresh,
@@ -218,38 +362,11 @@ class PhotoViewModel(
     }
 
     fun loadNextPage() {
-        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore || !uiState.hasMore) return
-
-        val page = uiState.nextPage
-        uiState = uiState.copy(
-            loadingMore = true,
-            message = ""
-        )
-        viewModelScope.launch {
-            fetchPage(
-                page = page,
-                initialLoad = false,
-                direction = PageLoadDirection.OLDER
-            )
-        }
+        // 已切换为“按可见区域按需加载”，这里保留空实现兼容旧调用点。
     }
 
     fun loadPreviousPage() {
-        if (uiState.loading || uiState.pullRefreshing || uiState.loadingMore) return
-        if (!uiState.hasMoreNewer || uiState.prevPage <= 0) return
-
-        val page = uiState.prevPage
-        uiState = uiState.copy(
-            loadingMore = true,
-            message = ""
-        )
-        viewModelScope.launch {
-            fetchPage(
-                page = page,
-                initialLoad = false,
-                direction = PageLoadDirection.NEWER
-            )
-        }
+        // 已切换为“按可见区域按需加载”，这里保留空实现兼容旧调用点。
     }
 
     fun seekToDay(day: String) {
@@ -257,21 +374,224 @@ class PhotoViewModel(
         if (uiState.loading || uiState.pullRefreshing) return
         if (day.isBlank()) return
 
-        // 根据时间轴估算锚点所在全局页码，用于后续向上补页。
-        val anchorPageHint = estimateAnchorPage(day)
         uiState = uiState.copy(
-            loadingMore = true,
+            timelineSeeking = false,
+            timelineSeekTargetDay = day,
             message = ""
         )
-        viewModelScope.launch {
-            fetchPage(
-                page = 1,
-                initialLoad = false,
-                anchorDay = day,
-                anchorMode = "day",
-                resetCache = true,
-                direction = PageLoadDirection.SEEK,
-                anchorPageHint = anchorPageHint
+        val daySlot = uiState.unifiedTimelineDays.firstOrNull { it.day == day } ?: return
+        val startIndex = daySlot.cloudStartIndex ?: return
+        val cloudCount = daySlot.cloudCount.coerceAtLeast(0)
+        if (cloudCount <= 0) return
+        ensureCloudWindowForRange(
+            startIndex = startIndex,
+            endIndex = startIndex + cloudCount - 1
+        )
+    }
+
+    /**
+     * 根据当前可见云端索引区间触发按需加载。
+     */
+    fun ensureCloudWindowForRange(startIndex: Long, endIndex: Long) {
+        if (!uiState.isLoggedIn) return
+        if (uiState.loading || uiState.pullRefreshing) return
+        val total = uiState.timelineTotalPhotos.coerceAtLeast(uiState.cloudIndexTotalPhotos)
+        if (total <= 0) return
+
+        val safeStart = startIndex.coerceIn(0L, (total - 1).toLong())
+        val safeEnd = endIndex.coerceIn(0L, (total - 1).toLong())
+        val normalizedStart = minOf(safeStart, safeEnd)
+        val normalizedEnd = maxOf(safeStart, safeEnd)
+
+        // 预取上下窗口，减少快速滚动时的空白占位闪烁。
+        val prefetch = (uiState.pageSize.coerceAtLeast(1) * 2).toLong()
+        val requestStart = (normalizedStart - prefetch).coerceAtLeast(0L)
+        val requestEnd = (normalizedEnd + prefetch).coerceAtMost((total - 1).toLong())
+        requestCloudWindowRange(requestStart..requestEnd)
+    }
+
+    private fun requestCloudWindowRange(range: LongRange) {
+        if (range.isEmpty()) return
+        val covered = mutableListOf<LongRange>().apply {
+            addAll(loadedCloudRanges)
+            addAll(inflightCloudRanges)
+        }
+        val missingRanges = subtractCoveredRanges(range, covered)
+        if (missingRanges.isEmpty()) return
+        val mergedMissingRanges = mergeRanges(missingRanges)
+        val requestRanges = splitRanges(mergedMissingRanges, MAX_WINDOW_REQUEST_SIZE)
+        if (requestRanges.isEmpty()) return
+
+        val token = uiState.authToken ?: return
+        requestRanges.forEach { missing ->
+            val start = missing.first.toInt()
+            val limit = (missing.last - missing.first + 1L).coerceAtLeast(1L).toInt()
+            inflightCloudRanges.add(missing)
+            viewModelScope.launch {
+                val useWindowApi = supportsWindowApi != false
+                val result = if (useWindowApi) {
+                    repository.adminPhotosWindow(token, start = start, limit = limit)
+                } else {
+                    loadCloudWindowRangeByLegacyPaging(token, missing)
+                }
+                when (result) {
+                    is Result.Success -> {
+                        if (useWindowApi) {
+                            supportsWindowApi = true
+                        }
+                        inflightCloudRanges.remove(missing)
+                        appendCloudWindow(result.data)
+                        // 以实际返回窗口标记已加载区间，避免末尾越界导致覆盖不准。
+                        val loadedRange = if (result.data.items.isEmpty()) {
+                            result.data.start.toLong()..result.data.start.toLong()
+                        } else {
+                            val first = result.data.items.first().globalIndex
+                            val last = result.data.items.last().globalIndex
+                            minOf(first, last)..maxOf(first, last)
+                        }
+                        addRange(loadedCloudRanges, loadedRange)
+                        scheduleGalleryRebuild(result.data.total)
+                    }
+
+                    is Result.Error -> {
+                        if (
+                            useWindowApi &&
+                            (result.exception is ApiException.NotFound || result.exception is ApiException.BadRequest)
+                        ) {
+                            // 兼容旧后端：窗口接口不存在时回退到 admin/photos 分页映射。
+                            supportsWindowApi = false
+                            when (val legacy = loadCloudWindowRangeByLegacyPaging(token, missing)) {
+                                is Result.Success -> {
+                                    inflightCloudRanges.remove(missing)
+                                    appendCloudWindow(legacy.data)
+                                    val loadedRange = if (legacy.data.items.isEmpty()) {
+                                        legacy.data.start.toLong()..legacy.data.start.toLong()
+                                    } else {
+                                        val first = legacy.data.items.first().globalIndex
+                                        val last = legacy.data.items.last().globalIndex
+                                        minOf(first, last)..maxOf(first, last)
+                                    }
+                                    addRange(loadedCloudRanges, loadedRange)
+                                    scheduleGalleryRebuild(legacy.data.total)
+                                }
+
+                                is Result.Error -> {
+                                    inflightCloudRanges.remove(missing)
+                                    if (legacy.exception is ApiException.Unauthorized) {
+                                        clearAuthState("登录状态已失效，请重新登录")
+                                        return@launch
+                                    }
+                                    uiState = uiState.copy(
+                                        loading = false,
+                                        pullRefreshing = false,
+                                        loadingMore = false,
+                                        message = "云端窗口加载失败: ${legacy.exception.message}"
+                                    )
+                                }
+                            }
+                            return@launch
+                        }
+                        inflightCloudRanges.remove(missing)
+                        if (result.exception is ApiException.Unauthorized) {
+                            clearAuthState("登录状态已失效，请重新登录")
+                            return@launch
+                        }
+                        uiState = uiState.copy(
+                            loading = false,
+                            pullRefreshing = false,
+                            loadingMore = false,
+                            message = "云端窗口加载失败: ${result.exception.message}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 旧后端兼容：用 admin/photos 分页结果映射成“全局索引窗口”。
+     */
+    private suspend fun loadCloudWindowRangeByLegacyPaging(
+        token: String,
+        range: LongRange
+    ): Result<PhotoWindowResponse> {
+        if (range.isEmpty()) {
+            return Result.Success(
+                PhotoWindowResponse(
+                    start = range.first.toInt(),
+                    limit = 0,
+                    total = uiState.cloudIndexTotalPhotos.coerceAtLeast(uiState.timelineTotalPhotos),
+                    items = emptyList()
+                )
+            )
+        }
+
+        val pageSize = uiState.pageSize.coerceAtLeast(1)
+        val firstPage = (range.first / pageSize.toLong()).toInt() + 1
+        val lastPage = (range.last / pageSize.toLong()).toInt() + 1
+        val out = mutableListOf<PhotoWindowItem>()
+
+        for (page in firstPage..lastPage) {
+            when (val pageResult = repository.adminListPhotos(token, page = page, pageSize = pageSize)) {
+                is Result.Success -> {
+                    val pageStartIndex = (page - 1).toLong() * pageSize.toLong()
+                    pageResult.data.items.forEachIndexed { offset, item ->
+                        val globalIndex = pageStartIndex + offset.toLong()
+                        if (globalIndex in range.first..range.last) {
+                            out.add(
+                                PhotoWindowItem(
+                                    globalIndex = globalIndex,
+                                    id = item.id,
+                                    fileName = item.fileName,
+                                    fileSize = item.fileSize,
+                                    modifiedTs = item.modifiedTs,
+                                    path = item.path
+                                )
+                            )
+                        }
+                    }
+                }
+
+                is Result.Error -> {
+                    return Result.Error(pageResult.exception)
+                }
+            }
+        }
+
+        val totalHint = maxOf(
+            uiState.cloudIndexTotalPhotos.coerceAtLeast(0),
+            uiState.timelineTotalPhotos.coerceAtLeast(0),
+            ((lastPage + 1) * pageSize)
+        )
+        return Result.Success(
+            PhotoWindowResponse(
+                start = range.first.toInt(),
+                limit = (range.last - range.first + 1L).toInt().coerceAtLeast(0),
+                total = totalHint,
+                items = out.sortedBy { it.globalIndex }
+            )
+        )
+    }
+
+    /**
+     * 合并多次窗口回包，降低滚动期全量重建频率。
+     */
+    private fun scheduleGalleryRebuild(totalHint: Int? = null) {
+        if (totalHint != null) {
+            pendingCloudTotalHint = maxOf(pendingCloudTotalHint, totalHint.coerceAtLeast(0))
+        }
+        galleryRebuildJob?.cancel()
+        galleryRebuildJob = viewModelScope.launch {
+            delay(GALLERY_REBUILD_DEBOUNCE_MS)
+            val nextTotal = maxOf(uiState.cloudIndexTotalPhotos, pendingCloudTotalHint)
+            pendingCloudTotalHint = 0
+            uiState = uiState.copy(
+                cloudIndexTotalPhotos = nextTotal,
+                loading = false,
+                pullRefreshing = false,
+                loadingMore = false,
+                galleryPhotos = buildUnifiedGalleryPhotos(),
+                message = ""
             )
         }
     }
@@ -283,48 +603,82 @@ class PhotoViewModel(
     fun seekToIndex(index: Int) {
         if (!uiState.isLoggedIn) return
         if (uiState.loading || uiState.pullRefreshing) return
-        val total = uiState.timelineTotalPhotos
+        val total = if (uiState.cloudIndexTotalPhotos > 0) {
+            uiState.cloudIndexTotalPhotos
+        } else {
+            uiState.unifiedTimelineTotalPhotos
+        }
         if (total <= 0) return
 
         val safeIndex = index.coerceIn(0, total - 1)
-        val anchorPageHint = (safeIndex / uiState.pageSize.coerceAtLeast(1)) + 1
         uiState = uiState.copy(
-            loadingMore = true,
+            timelineSeeking = false,
+            timelineSeekTargetDay = null,
             message = ""
         )
-        viewModelScope.launch {
-            fetchPage(
-                page = 1,
-                initialLoad = false,
-                anchorIndex = safeIndex.toLong(),
-                anchorMode = "index",
-                resetCache = true,
-                direction = PageLoadDirection.SEEK,
-                anchorPageHint = anchorPageHint
+        ensureCloudWindowForRange(startIndex = safeIndex.toLong(), endIndex = safeIndex.toLong())
+    }
+
+    /**
+     * 消费一次性的“定位到目标照片”请求，防止重复滚动。
+     */
+    fun consumePendingSeekCloudPhoto() {
+        if (uiState.pendingSeekCloudPhotoId != null) {
+            uiState = uiState.copy(
+                pendingSeekCloudPhotoId = null,
+                timelineSeeking = false,
+                timelineSeekTargetDay = null
             )
         }
     }
 
-    private fun estimateAnchorPage(day: String): Int {
+    private fun estimateAnchorPageByUnifiedDays(day: String): Int {
         val pageSize = uiState.pageSize.coerceAtLeast(1)
-        if (uiState.timelineDays.isEmpty()) return 1
-        // ISO 日期字符串可直接按字典序比较。
-        val newerCount = uiState.timelineDays
+        if (uiState.unifiedTimelineDays.isEmpty()) return 1
+        // 连续日期槽位按“最新->最旧”，按天累加总量估算锚点页。
+        val newerCount = uiState.unifiedTimelineDays
             .asSequence()
             .filter { it.day > day }
-            .sumOf { it.count.coerceAtLeast(0) }
+            .sumOf { it.totalCount.coerceAtLeast(0) }
         return (newerCount / pageSize) + 1
     }
 
-    private suspend fun loadGalleryTimeline() {
+    private suspend fun refreshCloudDayIndexCache() {
         val token = uiState.authToken ?: return
-        when (val result = repository.adminPhotosTimeline(token, mode = "day")) {
+        cloudDayCountCache.clear()
+        when (val result = repository.adminPhotosDayIndex(token)) {
             is Result.Success -> {
+                // 兼容旧后端：若 day-index 接口已存在但未返回 start_index，则客户端按“最新->最旧”补算。
+                val startIndexMap = buildDayStartIndexMap(
+                    result.data.days.map { dayItem ->
+                        PhotoTimelineDayItem(
+                            day = dayItem.day,
+                            count = dayItem.count,
+                            startIndex = dayItem.startIndex
+                        )
+                    }
+                )
+                result.data.days.forEach { item ->
+                    if (item.day.isNotBlank() && item.count > 0) {
+                        val resolvedStartIndex = item.startIndex ?: startIndexMap[item.day]
+                        cloudDayCountCache[item.day] = CloudDayBucket(
+                            count = item.count,
+                            startIndex = resolvedStartIndex
+                        )
+                    }
+                }
                 uiState = uiState.copy(
                     timelineMinDay = result.data.minDay,
                     timelineMaxDay = result.data.maxDay,
-                    timelineDays = result.data.days,
-                    timelineTotalPhotos = result.data.totalPhotos
+                    timelineDays = result.data.days.map {
+                        PhotoTimelineDayItem(
+                            day = it.day,
+                            count = it.count,
+                            startIndex = it.startIndex ?: startIndexMap[it.day]
+                        )
+                    },
+                    timelineTotalPhotos = result.data.totalPhotos,
+                    cloudIndexTotalPhotos = result.data.totalPhotos
                 )
             }
 
@@ -333,13 +687,125 @@ class PhotoViewModel(
                     clearAuthState("登录状态已失效，请重新登录")
                     return
                 }
-                // 时间轴加载失败不阻断列表加载，保留旧数据继续浏览。
-                uiState = uiState.copy(
-                    message = "时间轴加载失败: ${result.exception.message}",
-                    timelineTotalPhotos = 0
-                )
+                // 新接口失败时回退旧接口，兼容未升级后端。
+                when (val fallback = repository.adminPhotosTimeline(token, mode = "day")) {
+                    is Result.Success -> {
+                        // 旧接口可能没有 start_index：按“最新->最旧”顺序补算一份，保证按需加载可定位。
+                        val startIndexMap = buildDayStartIndexMap(fallback.data.days)
+                        fallback.data.days.forEach { item ->
+                            if (item.day.isNotBlank() && item.count > 0) {
+                                cloudDayCountCache[item.day] = CloudDayBucket(
+                                    count = item.count,
+                                    startIndex = item.startIndex ?: startIndexMap[item.day]
+                                )
+                            }
+                        }
+                        uiState = uiState.copy(
+                            timelineMinDay = fallback.data.minDay,
+                            timelineMaxDay = fallback.data.maxDay,
+                            timelineDays = fallback.data.days.map { dayItem ->
+                                dayItem.copy(startIndex = dayItem.startIndex ?: startIndexMap[dayItem.day])
+                            },
+                            timelineTotalPhotos = fallback.data.totalPhotos,
+                            cloudIndexTotalPhotos = fallback.data.totalPhotos
+                        )
+                    }
+
+                    is Result.Error -> {
+                        if (fallback.exception is ApiException.Unauthorized) {
+                            clearAuthState("登录状态已失效，请重新登录")
+                            return
+                        }
+                        // 时间轴加载失败不阻断列表加载，保留旧数据继续浏览。
+                        uiState = uiState.copy(
+                            message = "时间轴加载失败: ${fallback.exception.message}",
+                            timelineTotalPhotos = 0
+                        )
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * 生成“日期 -> 云端全局起始序号”映射。
+     * 若后端已提供 start_index 则优先使用；否则按日期降序累计补算（0=最新）。
+     */
+    private fun buildDayStartIndexMap(days: List<PhotoTimelineDayItem>): Map<String, Long> {
+        val sortedDesc = days
+            .filter { it.day.isNotBlank() && it.count > 0 }
+            .sortedByDescending { it.day }
+        var start = 0L
+        val out = linkedMapOf<String, Long>()
+        sortedDesc.forEach { dayItem ->
+            out[dayItem.day] = dayItem.startIndex ?: start
+            start += dayItem.count.coerceAtLeast(0)
+        }
+        return out
+    }
+
+    private fun rebuildUnifiedTimelineDays() {
+        val localDayCounts = linkedMapOf<String, Int>()
+        localPhotoCache.forEach { local ->
+            val day = dayKeyFromTimestamp(local.modifiedTs)
+            if (day.isNotBlank()) {
+                localDayCounts[day] = (localDayCounts[day] ?: 0) + 1
+            }
+        }
+
+        val allDays = linkedSetOf<String>()
+        allDays.addAll(localDayCounts.keys)
+        allDays.addAll(cloudDayCountCache.keys)
+        if (allDays.isEmpty()) {
+            uiState = uiState.copy(
+                unifiedTimelineDays = emptyList(),
+                unifiedTimelineTotalPhotos = 0
+            )
+            return
+        }
+
+        val parsedDays = allDays.mapNotNull { day ->
+            runCatching { LocalDate.parse(day, DateTimeFormatter.ISO_LOCAL_DATE) }.getOrNull()
+        }
+        if (parsedDays.isEmpty()) {
+            uiState = uiState.copy(
+                unifiedTimelineDays = emptyList(),
+                unifiedTimelineTotalPhotos = 0
+            )
+            return
+        }
+
+        // 仅保留“有照片”的日期槽位，滑块只在这些日期上定位。
+        val out = parsedDays
+            .distinct()
+            .sortedDescending()
+            .map { localDate ->
+                val day = localDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
+                val localCount = localDayCounts[day] ?: 0
+                val cloudBucket = cloudDayCountCache[day]
+                val cloudCount = cloudBucket?.count ?: 0
+                UnifiedTimelineDaySlot(
+                    day = day,
+                    localCount = localCount,
+                    cloudCount = cloudCount,
+                    totalCount = localCount + cloudCount,
+                    cloudStartIndex = cloudBucket?.startIndex
+                )
+            }
+            .filter { it.totalCount > 0 }
+
+        uiState = uiState.copy(
+            unifiedTimelineDays = out,
+            unifiedTimelineTotalPhotos = out.sumOf { it.totalCount.coerceAtLeast(0) }
+        )
+    }
+
+    private fun dayKeyFromTimestamp(timestampSec: Long): String {
+        val safeEpochSec = timestampSec.coerceAtLeast(0L)
+        return Instant.ofEpochSecond(safeEpochSec)
+            .atZone(ZoneId.systemDefault())
+            .toLocalDate()
+            .format(DateTimeFormatter.ISO_LOCAL_DATE)
     }
 
     private suspend fun fetchPage(
@@ -358,7 +824,7 @@ class PhotoViewModel(
             clearAuthState("登录状态已失效，请重新登录")
             return
         }
-        val result = repository.adminListPhotos(
+        var result = repository.adminListPhotos(
             token = token,
             page = page,
             pageSize = uiState.pageSize,
@@ -366,6 +832,29 @@ class PhotoViewModel(
             anchorIndex = anchorIndex,
             anchorMode = anchorMode
         )
+
+        var usedLegacyPageFallback = false
+        val pageSize = uiState.pageSize.coerceAtLeast(1)
+        val targetIndexInPage = anchorIndex?.let { (it % pageSize).toInt().coerceAtLeast(0) }
+        // 兼容旧后端：若不支持 anchor_index(index 模式) 导致 400，则回退为“按页跳转”。
+        // 这样可以继续精确到目标图片，而不是退化到“某天第一张”。
+        if (
+            anchorIndex != null &&
+            anchorMode == "index" &&
+            result is Result.Error &&
+            result.exception is ApiException.BadRequest
+        ) {
+            val fallbackPage = (anchorIndex / pageSize).toInt() + 1
+            result = repository.adminListPhotos(
+                token = token,
+                page = fallbackPage,
+                pageSize = pageSize,
+                anchorDay = null,
+                anchorIndex = null,
+                anchorMode = null
+            )
+            usedLegacyPageFallback = result is Result.Success
+        }
         when (result) {
             is Result.Success -> {
                 if (!isLatestGalleryRequest(requestVersion)) {
@@ -377,6 +866,19 @@ class PhotoViewModel(
                 }
                 appendCloudPhotos(items)
                 val unified = buildUnifiedGalleryPhotos()
+                val pendingSeekCloudId = if (direction == PageLoadDirection.SEEK) {
+                    if (anchorIndex != null) {
+                        if (usedLegacyPageFallback) {
+                            items.getOrNull((targetIndexInPage ?: 0).coerceAtMost(items.lastIndex))?.id
+                        } else {
+                            // 新后端 index 锚点：返回列表首张就是目标图。
+                            items.firstOrNull()?.id
+                        }
+                    } else {
+                        // 日期锚点：定位到返回窗口首图，确保 seek 完成后再释放锁定态。
+                        items.firstOrNull()?.id
+                    }
+                } else null
                 val hasMoreOlder = items.size >= uiState.pageSize
                 val effectiveAnchorPage = anchorPageHint?.coerceAtLeast(1) ?: 1
                 val nextPageValue = when (direction) {
@@ -407,6 +909,7 @@ class PhotoViewModel(
                     PageLoadDirection.NEWER -> uiState.hasMore
                     else -> hasMoreOlder
                 }
+                val keepSeeking = direction == PageLoadDirection.SEEK && pendingSeekCloudId != null
                 uiState = uiState.copy(
                     loading = false,
                     pullRefreshing = false,
@@ -416,6 +919,9 @@ class PhotoViewModel(
                     prevPage = prevPageValue,
                     hasMore = hasMoreOlderState,
                     hasMoreNewer = hasMoreNewer,
+                    pendingSeekCloudPhotoId = pendingSeekCloudId,
+                    timelineSeeking = keepSeeking,
+                    timelineSeekTargetDay = if (keepSeeking) uiState.timelineSeekTargetDay else null,
                     message = ""
                 )
             }
@@ -432,7 +938,11 @@ class PhotoViewModel(
                     pullRefreshing = false,
                     loadingMore = false,
                     galleryPhotos = buildUnifiedGalleryPhotos(),
+                    pendingSeekCloudPhotoId = null,
+                    timelineSeeking = false,
+                    timelineSeekTargetDay = null,
                     message = when {
+                        anchorIndex != null -> "图片定位失败: ${result.exception.message}"
                         !anchorDay.isNullOrBlank() -> "日期跳转失败: ${result.exception.message}"
                         initialLoad -> "加载失败: ${result.exception.message}"
                         else -> "分页加载失败: ${result.exception.message}"
@@ -906,7 +1416,14 @@ class PhotoViewModel(
             authDataStore.clearAuth()
             BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
         }
+        galleryRebuildJob?.cancel()
+        pendingCloudTotalHint = 0
         cloudPhotoCache.clear()
+        cloudIndexCache.clear()
+        cloudDayCountCache.clear()
+        cloudGlobalIndexById.clear()
+        loadedCloudRanges.clear()
+        inflightCloudRanges.clear()
         localPhotoCache.clear()
         uiState = uiState.copy(
             isLoggedIn = false,
@@ -914,6 +1431,8 @@ class PhotoViewModel(
             currentUser = null,
             pullRefreshing = false,
             galleryPhotos = emptyList(),
+            galleryIndexItems = emptyList(),
+            cloudIndexTotalPhotos = 0,
             nextPage = 1,
             prevPage = 0,
             hasMore = true,
@@ -921,6 +1440,12 @@ class PhotoViewModel(
             timelineMinDay = null,
             timelineMaxDay = null,
             timelineDays = emptyList(),
+            timelineTotalPhotos = 0,
+            unifiedTimelineDays = emptyList(),
+            unifiedTimelineTotalPhotos = 0,
+            timelineSeeking = false,
+            timelineSeekTargetDay = null,
+            pendingSeekCloudPhotoId = null,
             albumLoading = false,
             albumLoadingMore = false,
             albumRoots = emptyList(),
@@ -1070,8 +1595,106 @@ class PhotoViewModel(
         newList.forEach { item ->
             if (!existedIds.contains(item.id)) {
                 cloudPhotoCache.add(item)
+                existedIds.add(item.id)
             }
         }
+    }
+
+    /**
+     * 合并窗口接口返回的云端照片，并记录全局序号映射。
+     */
+    private fun appendCloudWindow(response: PhotoWindowResponse) {
+        if (response.items.isEmpty()) return
+        val photoItems = response.items.map { item ->
+            cloudGlobalIndexById[item.id] = item.globalIndex
+            PhotoItem(
+                id = item.id,
+                fileName = item.fileName,
+                fileSize = item.fileSize,
+                modifiedTs = item.modifiedTs,
+                path = item.path
+            )
+        }
+        appendCloudPhotos(photoItems)
+    }
+
+    /**
+     * 向区间集合中新增一个区间，并做相邻/重叠合并。
+     */
+    private fun addRange(ranges: MutableList<LongRange>, newRange: LongRange) {
+        if (newRange.first > newRange.last) return
+        ranges.add(newRange)
+        val merged = mergeRanges(ranges)
+        ranges.clear()
+        ranges.addAll(merged)
+    }
+
+    /**
+     * 计算目标区间中尚未覆盖的子区间集合。
+     */
+    private fun subtractCoveredRanges(target: LongRange, covered: List<LongRange>): List<LongRange> {
+        if (target.first > target.last) return emptyList()
+        val sortedCovered = covered
+            .filter { it.first <= it.last }
+            .sortedBy { it.first }
+        if (sortedCovered.isEmpty()) return listOf(target)
+
+        val out = mutableListOf<LongRange>()
+        var cursor = target.first
+        sortedCovered.forEach { range ->
+            if (range.last < cursor) return@forEach
+            if (range.first > target.last) return@forEach
+            if (range.first > cursor) {
+                out.add(cursor..minOf(target.last, range.first - 1L))
+            }
+            if (range.last + 1L > cursor) {
+                cursor = range.last + 1L
+            }
+        }
+        if (cursor <= target.last) {
+            out.add(cursor..target.last)
+        }
+        return out.filter { it.first <= it.last }
+    }
+
+    /**
+     * 合并重叠/相邻区间，减少请求碎片。
+     */
+    private fun mergeRanges(ranges: List<LongRange>): List<LongRange> {
+        if (ranges.isEmpty()) return emptyList()
+        return ranges
+            .filter { it.first <= it.last }
+            .sortedBy { it.first }
+            .fold(mutableListOf<LongRange>()) { acc, range ->
+                if (acc.isEmpty()) {
+                    acc.add(range)
+                    return@fold acc
+                }
+                val last = acc.last()
+                if (range.first <= last.last + 1L) {
+                    acc[acc.lastIndex] = last.first..maxOf(last.last, range.last)
+                } else {
+                    acc.add(range)
+                }
+                acc
+            }
+    }
+
+    /**
+     * 将大区间按固定大小切分，避免单次请求/单次回包过大。
+     */
+    private fun splitRanges(ranges: List<LongRange>, maxSize: Int): List<LongRange> {
+        val safeMax = maxSize.coerceAtLeast(1).toLong()
+        val out = mutableListOf<LongRange>()
+        ranges.forEach { range ->
+            var start = range.first
+            while (start <= range.last) {
+                val end = minOf(range.last, start + safeMax - 1L)
+                out.add(start..end)
+                start = end + 1L
+            }
+        }
+        return out
     }
 
     private suspend fun fetchAlbumFolder(
@@ -1150,6 +1773,7 @@ class PhotoViewModel(
             localUri = null,
             cloudPath = photo.path,
             cloudPhotoId = photo.id,
+            cloudGlobalIndex = null,
             syncStatus = SyncStatus.CLOUD_ONLY
         )
     }
@@ -1169,7 +1793,158 @@ class PhotoViewModel(
         localPhotoCache.addAll(queryLocalGalleryPhotos())
     }
 
-    private suspend fun queryLocalGalleryPhotos(maxCount: Int = 2000): List<LocalPhotoItem> =
+    /**
+     * 刷新云端全量轻量索引（分页拉取）。
+     */
+    private suspend fun refreshCloudIndexCache() {
+        val token = uiState.authToken ?: return
+        cloudIndexCache.clear()
+        cloudGlobalIndexById.clear()
+
+        val indexPageSize = 500
+        val legacyPageSize = 200
+        var page = 1
+        var totalFromApi = 0
+        var useLegacyList = false
+
+        while (true) {
+            val result = if (!useLegacyList) {
+                repository.adminListPhotosIndex(token, page = page, pageSize = indexPageSize)
+            } else {
+                // 兼容旧后端：回退到 admin/photos 做全量分页。
+                repository.adminListPhotos(token, page = page, pageSize = legacyPageSize)
+                    .let { listResult ->
+                        when (listResult) {
+                            is Result.Success -> Result.Success(
+                                PhotoIndexResponse(
+                                    page = listResult.data.page,
+                                    pageSize = listResult.data.pageSize,
+                                    total = 0, // 旧接口无 total，最终使用已加载数量兜底
+                                    items = listResult.data.items
+                                )
+                            )
+                            is Result.Error -> Result.Error(listResult.exception)
+                        }
+                    }
+            }
+
+            when (result) {
+                is Result.Success -> {
+                    val response = result.data
+                    val items = response.items
+                    if (!useLegacyList && totalFromApi <= 0) {
+                        totalFromApi = response.total.coerceAtLeast(0)
+                    }
+                    if (items.isEmpty()) break
+
+                    val effectivePageSize = if (useLegacyList) legacyPageSize else indexPageSize
+                    val startIndex = ((page - 1).toLong() * effectivePageSize.toLong()).coerceAtLeast(0L)
+                    items.forEachIndexed { offset, item ->
+                        cloudIndexCache.add(item)
+                        cloudGlobalIndexById[item.id] = startIndex + offset.toLong()
+                    }
+
+                    val loaded = cloudIndexCache.size
+                    if (useLegacyList) {
+                        if (items.size < legacyPageSize) {
+                            break
+                        }
+                    } else if (loaded >= totalFromApi || items.size < indexPageSize) {
+                        break
+                    }
+                    page += 1
+                }
+
+                is Result.Error -> {
+                    if (result.exception is ApiException.Unauthorized) {
+                        clearAuthState("登录状态已失效，请重新登录")
+                        return
+                    }
+                    // 兼容旧后端：首轮请求 photos-index 不存在时，自动回退 legacy 分页方案。
+                    if (
+                        !useLegacyList &&
+                        page == 1 &&
+                        (result.exception is ApiException.NotFound || result.exception is ApiException.BadRequest)
+                    ) {
+                        useLegacyList = true
+                        page = 1
+                        totalFromApi = 0
+                        continue
+                    }
+                    uiState = uiState.copy(
+                        cloudIndexTotalPhotos = cloudIndexCache.size,
+                        message = "加载云端索引失败: ${result.exception.message}"
+                    )
+                    return
+                }
+            }
+        }
+
+        if (totalFromApi <= 0) {
+            totalFromApi = cloudIndexCache.size
+        }
+        uiState = uiState.copy(cloudIndexTotalPhotos = totalFromApi.coerceAtLeast(cloudIndexCache.size))
+    }
+
+    /**
+     * 基于本地全量 + 云端全量轻量索引，构建稳定滑块索引。
+     */
+    private fun rebuildGalleryIndexItems() {
+        uiState = uiState.copy(
+            galleryIndexItems = buildGalleryIndexItems()
+        )
+    }
+
+    private fun buildGalleryIndexItems(): List<GalleryIndexItem> {
+        val localByKey = LinkedHashMap<String, LocalPhotoItem>()
+        localPhotoCache.forEach { local ->
+            localByKey.putIfAbsent(buildMatchKey(local.fileName, local.fileSize, local.modifiedTs), local)
+        }
+
+        val cloudByKey = LinkedHashMap<String, PhotoItem>()
+        cloudIndexCache.forEach { cloud ->
+            cloudByKey.putIfAbsent(buildMatchKey(cloud.fileName, cloud.fileSize, cloud.modifiedTs), cloud)
+        }
+
+        val allKeys = LinkedHashSet<String>()
+        allKeys.addAll(localByKey.keys)
+        allKeys.addAll(cloudByKey.keys)
+
+        return allKeys.mapNotNull { key ->
+            val local = localByKey[key]
+            val cloud = cloudByKey[key]
+            when {
+                local != null && cloud != null -> GalleryIndexItem(
+                    matchKey = key,
+                    modifiedTs = maxOf(local.modifiedTs, cloud.modifiedTs),
+                    cloudPhotoId = cloud.id,
+                    cloudGlobalIndex = cloudGlobalIndexById[cloud.id]
+                )
+
+                local != null -> GalleryIndexItem(
+                    matchKey = key,
+                    modifiedTs = local.modifiedTs,
+                    cloudPhotoId = null,
+                    cloudGlobalIndex = null
+                )
+
+                cloud != null -> GalleryIndexItem(
+                    matchKey = key,
+                    modifiedTs = cloud.modifiedTs,
+                    cloudPhotoId = cloud.id,
+                    cloudGlobalIndex = cloudGlobalIndexById[cloud.id]
+                )
+
+                else -> null
+            }
+        }.sortedWith(
+            compareByDescending<GalleryIndexItem> { it.modifiedTs }
+                .thenBy { it.cloudGlobalIndex ?: Long.MAX_VALUE }
+                .thenBy { it.matchKey }
+        )
+    }
+
+    private suspend fun queryLocalGalleryPhotos(maxCount: Int = Int.MAX_VALUE): List<LocalPhotoItem> =
         withContext(Dispatchers.IO) {
             val app = getApplication<Application>()
             if (!hasPhotoReadPermission(app)) {
@@ -1222,6 +1997,7 @@ class PhotoViewModel(
             localByKey.putIfAbsent(buildMatchKey(local.fileName, local.fileSize, local.modifiedTs), local)
         }
 
+        // 当前已加载云端窗口：仅使用窗口数据渲染照片墙，避免“索引层”直接污染列表状态。
         val cloudByKey = LinkedHashMap<String, PhotoItem>()
         cloudPhotoCache.forEach { cloud ->
             cloudByKey.putIfAbsent(buildMatchKey(cloud.fileName, cloud.fileSize, cloud.modifiedTs), cloud)
@@ -1233,17 +2009,18 @@ class PhotoViewModel(
 
         return allKeys.mapNotNull { key ->
             val local = localByKey[key]
-            val cloud = cloudByKey[key]
+            val cloudVisible = cloudByKey[key]
             when {
-                local != null && cloud != null -> UnifiedPhotoItem(
-                    uid = "both-${cloud.id}-${local.localId}",
+                local != null && cloudVisible != null -> UnifiedPhotoItem(
+                    uid = "both-${cloudVisible.id}-${local.localId}",
                     matchKey = key,
-                    fileName = cloud.fileName.ifBlank { local.fileName },
-                    fileSize = cloud.fileSize,
-                    modifiedTs = maxOf(cloud.modifiedTs, local.modifiedTs),
+                    fileName = cloudVisible.fileName.ifBlank { local.fileName },
+                    fileSize = cloudVisible.fileSize,
+                    modifiedTs = maxOf(cloudVisible.modifiedTs, local.modifiedTs),
                     localUri = local.contentUri,
-                    cloudPath = cloud.path,
-                    cloudPhotoId = cloud.id,
+                    cloudPath = cloudVisible.path,
+                    cloudPhotoId = cloudVisible.id,
+                    cloudGlobalIndex = cloudGlobalIndexById[cloudVisible.id],
                     syncStatus = SyncStatus.BOTH
                 )
 
@@ -1256,24 +2033,30 @@ class PhotoViewModel(
                     localUri = local.contentUri,
                     cloudPath = null,
                     cloudPhotoId = null,
+                    cloudGlobalIndex = null,
                     syncStatus = SyncStatus.LOCAL_ONLY
                 )
 
-                cloud != null -> UnifiedPhotoItem(
-                    uid = "cloud-${cloud.id}",
+                cloudVisible != null -> UnifiedPhotoItem(
+                    uid = "cloud-${cloudVisible.id}",
                     matchKey = key,
-                    fileName = cloud.fileName,
-                    fileSize = cloud.fileSize,
-                    modifiedTs = cloud.modifiedTs,
+                    fileName = cloudVisible.fileName,
+                    fileSize = cloudVisible.fileSize,
+                    modifiedTs = cloudVisible.modifiedTs,
                     localUri = null,
-                    cloudPath = cloud.path,
-                    cloudPhotoId = cloud.id,
+                    cloudPath = cloudVisible.path,
+                    cloudPhotoId = cloudVisible.id,
+                    cloudGlobalIndex = cloudGlobalIndexById[cloudVisible.id],
                     syncStatus = SyncStatus.CLOUD_ONLY
                 )
 
                 else -> null
             }
-        }.sortedByDescending { it.modifiedTs }
+        }.sortedWith(
+            compareByDescending<UnifiedPhotoItem> { it.modifiedTs }
+                .thenBy { it.matchKey }
+                .thenBy { it.uid }
+        )
     }
 
     private fun buildMatchKey(fileName: String, fileSize: Long, modifiedTs: Long): String {
@@ -1335,7 +2118,14 @@ class PhotoViewModel(
     private suspend fun clearAuthState(message: String) {
         authDataStore.clearAuth()
         BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
+        galleryRebuildJob?.cancel()
+        pendingCloudTotalHint = 0
         cloudPhotoCache.clear()
+        cloudIndexCache.clear()
+        cloudDayCountCache.clear()
+        cloudGlobalIndexById.clear()
+        loadedCloudRanges.clear()
+        inflightCloudRanges.clear()
         localPhotoCache.clear()
         uiState = uiState.copy(
             loading = false,
@@ -1347,6 +2137,8 @@ class PhotoViewModel(
             authToken = null,
             currentUser = null,
             galleryPhotos = emptyList(),
+            galleryIndexItems = emptyList(),
+            cloudIndexTotalPhotos = 0,
             nextPage = 1,
             prevPage = 0,
             hasMore = true,
@@ -1354,6 +2146,12 @@ class PhotoViewModel(
             timelineMinDay = null,
             timelineMaxDay = null,
             timelineDays = emptyList(),
+            timelineTotalPhotos = 0,
+            unifiedTimelineDays = emptyList(),
+            unifiedTimelineTotalPhotos = 0,
+            timelineSeeking = false,
+            timelineSeekTargetDay = null,
+            pendingSeekCloudPhotoId = null,
             albumRoots = emptyList(),
             selectedAlbumRootId = null,
             albumCurrentFolder = "",

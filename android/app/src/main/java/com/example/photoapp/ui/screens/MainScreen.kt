@@ -1,8 +1,17 @@
 package com.example.photoapp.ui.screens
 
+import android.Manifest
 import android.app.Activity
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.util.Log
+import android.util.Size
 import android.widget.Toast
+import androidx.collection.LruCache
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
@@ -10,6 +19,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -61,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,9 +82,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -87,6 +102,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
 import com.google.accompanist.swiperefresh.SwipeRefresh
 import com.google.accompanist.swiperefresh.SwipeRefreshIndicator
 import com.google.accompanist.swiperefresh.rememberSwipeRefreshState
@@ -94,8 +111,8 @@ import com.example.photoapp.data.api.ApiConfig
 import com.example.photoapp.data.model.AlbumBreadcrumbItem
 import com.example.photoapp.data.model.AlbumChildFolderItem
 import com.example.photoapp.data.model.AlbumRootItem
-import com.example.photoapp.data.model.PhotoTimelineDayItem
 import com.example.photoapp.data.model.SyncStatus
+import com.example.photoapp.data.model.UnifiedTimelineDaySlot
 import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
 import com.example.photoapp.ui.PhotoViewModel
@@ -104,12 +121,15 @@ import com.example.photoapp.ui.components.EmptyState
 import com.example.photoapp.ui.components.ImmersivePhotoViewer
 import com.example.photoapp.ui.components.LoadingIndicator
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -117,18 +137,47 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.time.temporal.WeekFields
 import java.util.Locale
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private val SegmentedBackground = Color(0xCC151F2C)
-private val SegmentSelected = Color(0xFF2D3A4C)
-private val SegmentText = Color(0xFFD7DEE9)
 private val PullRefreshTriggerDistance = 36.dp
 private val GalleryLabelStartPadding = 10.dp
 private val GalleryGridTopPadding = 4.dp
 private val GalleryGridBottomPadding = 126.dp
-private val QuickScrubberBottomPadding = GalleryGridBottomPadding
+private val QuickScrubberBottomPadding = 0.dp // 轨道底边贴住 tab 上沿
+private const val VisibleRangeSampleMs = 100L
+private const val VisibleRangeMinShift = 24L
+private const val LocalThumbCacheMaxKb = 24 * 1024 // 24MB
+private const val ThumbLogTag = "GalleryThumb"
+
+/**
+ * 构建读取本地照片所需权限列表（按 Android 版本区分）。
+ */
+private fun buildPhotoReadPermissions(): Array<String> {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+    } else {
+        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    }
+}
+
+private object LocalThumbCache {
+    // 本地缩略图内存缓存：避免快速滚动时重复 loadThumbnail。
+    private val cache = object : LruCache<String, Bitmap>(LocalThumbCacheMaxKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+
+    fun put(key: String, bitmap: Bitmap) {
+        cache.put(key, bitmap)
+    }
+}
 
 /**
  * 主界面导航
@@ -139,6 +188,16 @@ fun PhotoApp(
 ) {
     val uiState = viewModel.uiState
     val context = LocalContext.current
+    val photoPermissions = remember { buildPhotoReadPermissions() }
+    val photoPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        // 授权成功后立即刷新图库与备份目录，避免“已授权但列表仍为空”。
+        if (viewModel.hasPhotoReadPermission()) {
+            viewModel.refresh()
+            viewModel.refreshBackupBuckets()
+        }
+    }
     // 应用级返回动作：直接结束 Activity。
     val finishApp: () -> Unit = remember(context) {
         { (context as? Activity)?.finish() }
@@ -154,6 +213,12 @@ fun PhotoApp(
             lastBackPressedAt = now
             Toast.makeText(context, "再按一次返回退出", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    LaunchedEffect(uiState.authInitialized, uiState.isLoggedIn) {
+        if (!uiState.authInitialized || !uiState.isLoggedIn) return@LaunchedEffect
+        if (viewModel.hasPhotoReadPermission()) return@LaunchedEffect
+        photoPermissionLauncher.launch(photoPermissions)
     }
 
     if (!uiState.authInitialized) {
@@ -206,10 +271,16 @@ fun ModernPhotoScreen(
     var viewerPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
     // 大图来源：`false` 表示图库，`true` 表示相册目录。
     var viewerFromAlbum by rememberSaveable { mutableStateOf(false) }
+    // 共享元素起点：记录被点击缩略图在窗口中的位置。
+    var viewerLaunchBounds by remember { mutableStateOf<Rect?>(null) }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
-    val wallEntries = remember(state.galleryPhotos, state.groupMode) {
-        buildWallEntries(state.galleryPhotos, state.groupMode)
+    val wallEntries = remember(state.galleryPhotos, state.groupMode, state.unifiedTimelineDays) {
+        buildWallEntries(
+            photos = state.galleryPhotos,
+            mode = state.groupMode,
+            timelineDays = state.unifiedTimelineDays
+        )
     }
     val galleryPinnedDate by remember(wallEntries, state.groupMode, galleryGridState) {
         derivedStateOf {
@@ -235,6 +306,7 @@ fun ModernPhotoScreen(
     LaunchedEffect(bottomTab) {
         if (bottomTab != BottomTab.Gallery && bottomTab != BottomTab.Albums) {
             viewerPhotoId = null
+            viewerLaunchBounds = null
         }
     }
 
@@ -256,7 +328,10 @@ fun ModernPhotoScreen(
 
     BackHandler {
         when {
-            viewerPhotoId != null -> viewerPhotoId = null
+            viewerPhotoId != null -> {
+                viewerPhotoId = null
+                viewerLaunchBounds = null
+            }
             bottomTab == BottomTab.Albums && state.albumCurrentFolder.isNotBlank() -> {
                 viewModel.openAlbumParentFolder()
             }
@@ -282,35 +357,23 @@ fun ModernPhotoScreen(
     ) { paddingValues ->
         when (bottomTab) {
             BottomTab.Gallery -> {
-                InfinitePagingEffect(
-                    gridState = galleryGridState,
-                    entrySize = wallEntries.size,
-                    loading = state.loading,
-                    loadingMore = state.loadingMore,
-                    hasMore = state.hasMore,
-                    onLoadMore = { viewModel.loadNextPage() }
-                )
-                ReversePagingEffect(
-                    gridState = galleryGridState,
-                    loading = state.loading,
-                    loadingMore = state.loadingMore,
-                    hasMoreNewer = state.hasMoreNewer,
-                    onLoadPrevious = { viewModel.loadPreviousPage() }
-                )
-
                 GalleryTabContent(
                     state = state,
                     entries = wallEntries,
                     gridState = galleryGridState,
                     paddingValues = paddingValues,
-                    onPhotoClick = { photoUid ->
+                    onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = false
+                        viewerLaunchBounds = bounds
                         viewerPhotoId = photoUid
                     },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
-                    onSeekIndex = { index -> viewModel.seekToIndex(index) }
+                    onSeekDay = { day -> viewModel.seekToDay(day) },
+                    onVisibleCloudRangeChange = { start, end ->
+                        viewModel.ensureCloudWindowForRange(startIndex = start, endIndex = end)
+                    }
                 )
             }
 
@@ -329,6 +392,7 @@ fun ModernPhotoScreen(
                     entrySize = albumEntrySize,
                     loading = state.albumLoading,
                     loadingMore = state.albumLoadingMore,
+                    enabled = true,
                     hasMore = state.albumHasMore,
                     onLoadMore = { viewModel.loadMoreAlbumPhotos() }
                 )
@@ -340,8 +404,9 @@ fun ModernPhotoScreen(
                     onSelectRoot = { rootId -> viewModel.openAlbumRoot(rootId) },
                     onOpenFolder = { folder -> viewModel.openAlbumFolder(folder) },
                     onOpenParentFolder = { viewModel.openAlbumParentFolder() },
-                    onPhotoClick = { photoUid ->
+                    onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = true
+                        viewerLaunchBounds = bounds
                         viewerPhotoId = photoUid
                     },
                     onPullRefresh = { viewModel.refreshAlbumFolder() },
@@ -373,7 +438,11 @@ fun ModernPhotoScreen(
         ImmersivePhotoViewer(
             photos = viewerPhotos,
             startIndex = startIndex,
-            onDismiss = { viewerPhotoId = null },
+            onDismiss = {
+                viewerPhotoId = null
+                viewerLaunchBounds = null
+            },
+            launchBoundsInWindow = viewerLaunchBounds,
             adminToken = state.authToken
         )
     }
@@ -489,16 +558,17 @@ private fun GalleryTabContent(
     entries: List<WallEntry>,
     gridState: LazyGridState,
     paddingValues: PaddingValues,
-    onPhotoClick: (String) -> Unit,
+    onPhotoClick: (String, Rect?) -> Unit,
     onGroupModeChange: (GroupMode) -> Unit,
     onScanDefault: () -> Unit,
     onPullRefresh: () -> Unit,
-    onSeekIndex: (Int) -> Unit
+    onSeekDay: (String) -> Unit,
+    onVisibleCloudRangeChange: (Long, Long) -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
-        state.loading && state.galleryPhotos.isEmpty() -> GalleryContentState.Loading
-        !state.loading && state.galleryPhotos.isEmpty() -> GalleryContentState.Empty
+        state.loading && entries.isEmpty() -> GalleryContentState.Loading
+        !state.loading && entries.isEmpty() -> GalleryContentState.Empty
         else -> GalleryContentState.Content
     }
 
@@ -508,23 +578,46 @@ private fun GalleryTabContent(
     var hideScrubberJob by remember { mutableStateOf<Job?>(null) }
     var showQuickScrubber by remember { mutableStateOf(false) }
     var scrubberDragging by remember { mutableStateOf(false) }
-    // 时间轴索引：按“全量照片数量”映射比例，避免日期不连续导致滑块跳变。
-    val timelineIndex = remember(state.timelineDays, state.timelineTotalPhotos) {
-        buildTimelinePhotoIndex(state.timelineDays, state.timelineTotalPhotos)
+    // 最近一次已上报的可见云端索引区间，用于抑制小幅抖动回调。
+    var lastDispatchedCloudRange by remember { mutableStateOf<LongRange?>(null) }
+    var lastDispatchedAtMs by remember { mutableLongStateOf(0L) }
+    // 日期时间轴：基于“本地+云端按天索引”建立，按日期等距映射。
+    val timelineIndex = remember(state.unifiedTimelineDays) {
+        buildContinuousDayTimelineIndex(state.unifiedTimelineDays)
     }
     val currentVisibleDayKey by remember(entries, gridState) {
         derivedStateOf {
             resolveCurrentVisibleDayKey(entries, gridState)
         }
     }
-    val passiveScrubberRatio by remember(currentVisibleDayKey, timelineIndex) {
+    val passiveScrubberRatio by remember(
+        currentVisibleDayKey,
+        timelineIndex,
+        state.timelineSeeking,
+        state.timelineSeekTargetDay
+    ) {
         derivedStateOf {
-            timelineIndex?.ratioForDayKey(currentVisibleDayKey) ?: 0f
+            when {
+                timelineIndex == null -> 0f
+                state.timelineSeeking && !state.timelineSeekTargetDay.isNullOrBlank() -> {
+                    timelineIndex.ratioForDayKey(state.timelineSeekTargetDay)
+                }
+                else -> timelineIndex.ratioForDayKey(currentVisibleDayKey)
+            }
+        }
+    }
+    // 仅在列表顶部允许下拉刷新，避免中段刷新引入大范围重排。
+    val galleryAtTop by remember(gridState, entries) {
+        derivedStateOf {
+            entries.isEmpty() || (
+                gridState.firstVisibleItemIndex == 0 &&
+                    gridState.firstVisibleItemScrollOffset == 0
+                )
         }
     }
 
     fun showScrubberTemporarily() {
-        if (timelineIndex == null || timelineIndex.totalPhotos <= 0) return
+        if (timelineIndex == null || timelineIndex.totalDays <= 0) return
         showQuickScrubber = true
         hideScrubberJob?.cancel()
         if (!scrubberDragging) {
@@ -537,8 +630,8 @@ private fun GalleryTabContent(
         }
     }
 
-    LaunchedEffect(gridState, timelineIndex?.totalPhotos) {
-        if (timelineIndex == null || timelineIndex.totalPhotos <= 0) return@LaunchedEffect
+    LaunchedEffect(gridState, timelineIndex?.totalDays) {
+        if (timelineIndex == null || timelineIndex.totalDays <= 0) return@LaunchedEffect
         snapshotFlow {
             gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
         }
@@ -549,12 +642,51 @@ private fun GalleryTabContent(
             }
     }
 
+    LaunchedEffect(entries, gridState) {
+        snapshotFlow {
+            resolveVisibleCloudIndexRange(entries, gridState)
+        }
+            .filterNotNull()
+            .distinctUntilChanged()
+            .collect { range ->
+                val now = System.currentTimeMillis()
+                if (now - lastDispatchedAtMs < VisibleRangeSampleMs) return@collect
+                if (shouldDispatchVisibleCloudRange(lastDispatchedCloudRange, range, VisibleRangeMinShift)) {
+                    onVisibleCloudRangeChange(range.first, range.last)
+                    lastDispatchedCloudRange = range
+                    lastDispatchedAtMs = now
+                }
+            }
+    }
+
+    // 滚动停止后补一次“精确范围”请求，确保静止时可见区完整。
+    LaunchedEffect(entries, gridState) {
+        snapshotFlow {
+            gridState.isScrollInProgress to resolveVisibleCloudIndexRange(entries, gridState)
+        }
+            .filter { pair -> !pair.first && pair.second != null }
+            .map { pair -> pair.second!! }
+            .distinctUntilChanged()
+            .collect { range ->
+                if (range != lastDispatchedCloudRange) {
+                    onVisibleCloudRangeChange(range.first, range.last)
+                    lastDispatchedCloudRange = range
+                    lastDispatchedAtMs = System.currentTimeMillis()
+                }
+            }
+    }
+
     SwipeRefresh(
         modifier = Modifier
             .fillMaxSize()
             .padding(paddingValues),
         state = swipeState,
-        onRefresh = onPullRefresh,
+        onRefresh = {
+            if (galleryAtTop) {
+                onPullRefresh()
+            }
+        },
+        swipeEnabled = galleryAtTop,
         refreshTriggerDistance = PullRefreshTriggerDistance,
         indicator = { indicatorState, _ ->
             SwipeRefreshIndicator(
@@ -624,19 +756,28 @@ private fun GalleryTabContent(
                     .padding(bottom = 10.dp)
             )
 
-            if (timelineIndex != null && timelineIndex.totalPhotos > 0 && showQuickScrubber) {
+            if (timelineIndex != null && timelineIndex.totalDays > 0 && showQuickScrubber) {
                 DateQuickScrubber(
                     timelineIndex = timelineIndex,
                     currentRatio = passiveScrubberRatio,
                     labelForIndex = { index ->
-                        buildScrubberBubbleLabel(
-                            timelineIndex.dayForIndex(index) ?: state.timelineMaxDay ?: state.timelineMinDay ?: ""
-                        )
+                        buildScrubberBubbleLabel(timelineIndex.dayForIndex(index).orEmpty())
                     },
                     onSeekIndex = { targetIndex ->
+                        val targetDay = timelineIndex.dayForIndex(targetIndex) ?: return@DateQuickScrubber
+                        val targetEntryIndex = entries.indexOfFirst { entry ->
+                            when (entry) {
+                                is WallPhoto -> groupKey(entry.photo.modifiedTs, GroupMode.DAY) == targetDay
+                                is WallPlaceholder -> entry.dayKey == targetDay
+                                else -> false
+                            }
+                        }
                         quickJumpJob?.cancel()
                         quickJumpJob = scope.launch {
-                            onSeekIndex(targetIndex)
+                            if (targetEntryIndex >= 0) {
+                                gridState.scrollToItem(targetEntryIndex)
+                            }
+                            onSeekDay(targetDay)
                         }
                     },
                     onInteract = {
@@ -668,12 +809,12 @@ private fun GalleryTabContent(
                     .padding(top = 8.dp)
             ) {
                 Surface(
-                    color = Color(0xCC202B38),
+                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.86f),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
                         text = state.message,
-                        color = SegmentText,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
@@ -692,7 +833,7 @@ private fun AlbumTabContent(
     onSelectRoot: (Long) -> Unit,
     onOpenFolder: (String) -> Unit,
     onOpenParentFolder: () -> Unit,
-    onPhotoClick: (String) -> Unit,
+    onPhotoClick: (String, Rect?) -> Unit,
     onPullRefresh: () -> Unit,
     onReloadRoots: () -> Unit
 ) {
@@ -831,7 +972,7 @@ private fun AlbumTabContent(
                                     GalleryPhotoCell(
                                         photo = photo,
                                         adminToken = state.authToken,
-                                        onClick = { onPhotoClick(photo.uid) }
+                                        onClick = { bounds -> onPhotoClick(photo.uid, bounds) }
                                     )
                                 }
                             }
@@ -877,12 +1018,12 @@ private fun AlbumTabContent(
                     .padding(top = 8.dp)
             ) {
                 Surface(
-                    color = Color(0xCC202B38),
+                    color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.86f),
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
                         text = state.message,
-                        color = SegmentText,
+                        color = MaterialTheme.colorScheme.inverseOnSurface,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                     )
@@ -1068,7 +1209,7 @@ private fun GalleryGrid(
     loadingMore: Boolean,
     hasMore: Boolean,
     adminToken: String?,
-    onPhotoClick: (String) -> Unit
+    onPhotoClick: (String, Rect?) -> Unit
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(3),
@@ -1099,8 +1240,14 @@ private fun GalleryGrid(
                         GalleryPhotoCell(
                             photo = entry.photo,
                             adminToken = adminToken,
-                            onClick = { onPhotoClick(entry.photo.uid) }
+                            onClick = { bounds -> onPhotoClick(entry.photo.uid, bounds) }
                         )
+                    }
+                }
+
+                is WallPlaceholder -> {
+                    item(key = entry.key) {
+                        GalleryPlaceholderCell(stateLabel = "未请求")
                     }
                 }
             }
@@ -1119,10 +1266,37 @@ private fun GalleryGrid(
 }
 
 @Composable
+private fun GalleryPlaceholderCell() {
+    GalleryPlaceholderCell(stateLabel = null)
+}
+
+@Composable
+private fun GalleryPlaceholderCell(stateLabel: String?) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(118.dp)
+            // 与照片墙背景一致，让占位尽量“隐形”。
+            .background(MaterialTheme.colorScheme.background, RoundedCornerShape(2.dp))
+    ) {
+        if (!stateLabel.isNullOrBlank()) {
+            Text(
+                text = stateLabel,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f),
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 6.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun GroupHeaderText(title: String) {
     Text(
         text = title,
-        color = Color.White,
+        color = MaterialTheme.colorScheme.onBackground,
         style = MaterialTheme.typography.titleMedium,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(
@@ -1135,7 +1309,7 @@ private fun GroupHeaderText(title: String) {
 
 @Composable
 private fun DateQuickScrubber(
-    timelineIndex: TimelinePhotoIndex,
+    timelineIndex: ContinuousDayTimelineIndex,
     currentRatio: Float,
     labelForIndex: (Int) -> String,
     onSeekIndex: (Int) -> Unit,
@@ -1143,15 +1317,12 @@ private fun DateQuickScrubber(
     onDraggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (timelineIndex.totalPhotos <= 0) return
+    if (timelineIndex.totalDays <= 0) return
 
     val safeCurrentRatio = currentRatio.coerceIn(0f, 1f)
-    val scope = rememberCoroutineScope()
     var railHeightPx by remember { mutableStateOf(1f) }
     var dragging by remember { mutableStateOf(false) }
     var previewRatio by remember { mutableStateOf(safeCurrentRatio) }
-    var seekHolding by remember { mutableStateOf(false) }
-    var seekReleaseJob by remember { mutableStateOf<Job?>(null) }
     val density = LocalDensity.current
     val trackTouchWidth = 44.dp
     val handleWidth = 36.dp
@@ -1162,14 +1333,9 @@ private fun DateQuickScrubber(
     val blueStripHeightPx = with(density) { blueStripHeight.toPx() }
     val handleHitSlopPx = with(density) { 14.dp.toPx() } // 把手额外命中范围，便于单手抓取
 
-    LaunchedEffect(safeCurrentRatio, dragging, seekHolding) {
-        if (!dragging && !seekHolding) {
+    LaunchedEffect(safeCurrentRatio, dragging) {
+        if (!dragging) {
             previewRatio = safeCurrentRatio
-        }
-    }
-    LaunchedEffect(safeCurrentRatio, seekHolding) {
-        if (seekHolding && abs(safeCurrentRatio - previewRatio) < 0.02f) {
-            seekHolding = false
         }
     }
 
@@ -1185,7 +1351,7 @@ private fun DateQuickScrubber(
     }
 
     fun indexForRatio(ratio: Float): Int {
-        val total = timelineIndex.totalPhotos
+        val total = timelineIndex.totalDays
         if (total <= 1) return 0
         // 顶部 ratio=0 => index=0（最新）；底部 ratio=1 => index=total-1（最旧）。
         return (ratio.coerceIn(0f, 1f) * (total - 1).toFloat()).roundToInt().coerceIn(0, total - 1)
@@ -1193,17 +1359,10 @@ private fun DateQuickScrubber(
 
     fun commitSeek(ratio: Float) {
         previewRatio = ratio
-        seekHolding = true
-        seekReleaseJob?.cancel()
-        // 若网络较慢，最多保留 1.2s，避免滑块永久“锁住”。
-        seekReleaseJob = scope.launch {
-            delay(1200)
-            seekHolding = false
-        }
         onSeekIndex(indexForRatio(ratio))
     }
 
-    val activeRatioTarget = if (dragging || seekHolding) previewRatio else safeCurrentRatio
+    val activeRatioTarget = if (dragging) previewRatio else safeCurrentRatio
     // 被动滚动时做短时插值，避免滑块跳动感。
     val activeRatio by animateFloatAsState(
         targetValue = activeRatioTarget,
@@ -1268,7 +1427,7 @@ private fun DateQuickScrubber(
                 .onSizeChanged { size ->
                     railHeightPx = size.height.toFloat().coerceAtLeast(1f)
                 }
-                .pointerInput(timelineIndex.totalPhotos) {
+                .pointerInput(timelineIndex.totalDays) {
                     // 关键点：
                     // 1) 只有按到把手附近才接管拖拽并消费事件，否则让照片墙正常滚动。
                     // 2) 非把手区域支持轻触跳转，但不会阻塞滚动手势。
@@ -1388,37 +1547,101 @@ private fun DateQuickScrubber(
 private fun GalleryPhotoCell(
     photo: UnifiedPhotoItem,
     adminToken: String?,
-    onClick: () -> Unit
+    onClick: (Rect?) -> Unit
 ) {
     val context = LocalContext.current
-    val modelData = photo.localUri ?: photo.cloudPath?.let { path ->
-        ApiConfig.buildPreviewUrl(
-            path = path,
-            size = "thumb",
-            token = adminToken
-        )
+    val density = LocalDensity.current
+    // 网格缩略图固定高度 118dp，按该尺寸请求可显著降低解码压力。
+    val thumbSizePx = with(density) { 118.dp.roundToPx() }
+    val localUri = photo.localUri
+    val cloudModelData = photo.cloudPath?.let { path ->
+        ApiConfig.buildPreviewUrl(path = path, size = "thumb", token = adminToken)
     }
+    // 共享元素动画起点：当前缩略图在窗口中的矩形。
+    var boundsInWindow by remember(photo.uid) { mutableStateOf<Rect?>(null) }
+    // 云端缩略图请求状态：用于区分“未请求”和“请求失败”。
+    var cloudRetryToken by remember(photo.uid) { mutableIntStateOf(0) }
+    var cloudErrorLabel by remember(photo.uid) { mutableStateOf<String?>(null) }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
             .height(118.dp)
-            .clickable(onClick = onClick),
+            .onGloballyPositioned { coordinates ->
+                boundsInWindow = coordinates.boundsInWindow()
+            }
+            .clickable { onClick(boundsInWindow) },
         shape = RoundedCornerShape(2.dp),
-        // 图片未加载完成时使用主题背景色，避免滑动时出现突兀色块。
+        // 与照片墙背景一致，避免占位色块突兀。
         color = MaterialTheme.colorScheme.background
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(modelData)
-                    // 缩略图淡入，避免图片瞬间“跳出来”。
-                    .crossfade(220)
-                    .build(),
-                contentDescription = photo.fileName,
-                // 使用裁切填满卡片，避免留白。
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
+            if (!localUri.isNullOrBlank()) {
+                LocalThumbnailImage(
+                    context = context,
+                    localUri = localUri,
+                    thumbSizePx = thumbSizePx,
+                    contentDescription = photo.fileName
+                )
+            } else {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(cloudModelData)
+                        // 用参数驱动重试请求，避免同模型下不触发重拉。
+                        .setParameter("retry_token", cloudRetryToken)
+                        // 云端缩略图做轻量淡入，降低“突然出现”的生硬感。
+                        .crossfade(180)
+                        .allowHardware(true)
+                        .precision(Precision.INEXACT)
+                        .scale(Scale.FILL)
+                        .size(thumbSizePx, thumbSizePx)
+                        .build(),
+                    contentDescription = photo.fileName,
+                    // 使用裁切填满卡片，避免留白。
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    onLoading = {
+                        cloudErrorLabel = null
+                    },
+                    onSuccess = {
+                        cloudErrorLabel = null
+                    },
+                    onError = { state ->
+                        val throwable = state.result.throwable
+                        // 输出到 logcat，便于定位具体失败原因。
+                        logThumbError(
+                            throwable = throwable,
+                            photoUid = photo.uid,
+                            cloudPath = photo.cloudPath,
+                            retry = cloudRetryToken
+                        )
+                        // 瞬态错误自动重试最多 2 次，覆盖快速滑动下的取消/网络抖动。
+                        if (cloudRetryToken < 2 && isTransientThumbError(throwable)) {
+                            cloudRetryToken += 1
+                            cloudErrorLabel = "重试中(${cloudRetryToken}/2)"
+                        } else {
+                            cloudErrorLabel = conciseThumbError(throwable)
+                        }
+                    }
+                )
+            }
+            if (!cloudErrorLabel.isNullOrBlank() && localUri.isNullOrBlank()) {
+                Surface(
+                    color = Color(0xB0202B38),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 6.dp)
+                ) {
+                    Text(
+                        text = cloudErrorLabel.orEmpty(),
+                        color = Color(0xFFE5ECF5),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
             SyncStatusBadge(
                 status = photo.syncStatus,
                 modifier = Modifier
@@ -1427,6 +1650,202 @@ private fun GalleryPhotoCell(
             )
         }
     }
+}
+
+/**
+ * 是否属于可重试的瞬态缩略图错误（常见于快速滑动触发取消）。
+ */
+private fun isTransientThumbError(throwable: Throwable?): Boolean {
+    val root = throwable?.let { rootCause(it) }
+    val rootMessage = root?.message?.lowercase(Locale.ROOT).orEmpty()
+    val message = throwable?.message?.lowercase(Locale.ROOT).orEmpty()
+    return message.contains("interrupted") ||
+        message.contains("canceled") ||
+        message.contains("cancelled") ||
+        message.contains("network request failed") ||
+        (root is IllegalStateException && (
+            rootMessage.contains("closed") || rootMessage.contains("cancel")
+            )) ||
+        message.contains("timeout")
+}
+
+/**
+ * 生成简短可读的缩略图错误提示，便于区分“请求失败”与“未请求”。
+ */
+private fun conciseThumbError(throwable: Throwable?): String {
+    if (throwable == null) return "失败:未知错误"
+
+    // 先按异常类型/根因分类，避免被外层“Network request failed”覆盖真实原因。
+    val root = rootCause(throwable)
+    val rootMessage = root.message.orEmpty().lowercase(Locale.ROOT)
+    val message = throwable.message.orEmpty().lowercase(Locale.ROOT)
+
+    return when {
+        root is InterruptedIOException ||
+            rootMessage.contains("interrupted") ||
+            rootMessage.contains("canceled") ||
+            rootMessage.contains("cancelled") ->
+            "失败:请求取消"
+        root is SocketTimeoutException ||
+            rootMessage.contains("timeout") ||
+            message.contains("timeout") ->
+            "失败:请求超时"
+        root is UnknownHostException ||
+            rootMessage.contains("unable to resolve host") ->
+            "失败:DNS失败"
+        root is ConnectException ||
+            rootMessage.contains("failed to connect") ||
+            rootMessage.contains("connection refused") ->
+            "失败:连接失败"
+        root is IllegalStateException &&
+            (rootMessage.contains("closed") || rootMessage.contains("cancel")) ->
+            "失败:请求中断"
+        root is IllegalStateException ->
+            "失败:状态异常"
+        message.contains("401") || message.contains("403") || message.contains("forbidden") || message.contains("unauthorized") ->
+            "失败:无权限"
+        message.contains("404") || message.contains("not found") ->
+            "失败:资源不存在"
+        message.contains("network request failed") || message.contains("network") ->
+            "失败:网络层异常(${root.javaClass.simpleName})"
+        else -> {
+            val brief = root.message.orEmpty().ifBlank { throwable.message.orEmpty() }.trim()
+            if (brief.isBlank()) "失败:未知错误" else "失败:${brief.take(20)}"
+        }
+    }
+}
+
+private fun rootCause(throwable: Throwable): Throwable {
+    var current: Throwable = throwable
+    var guard = 0
+    while (current.cause != null && current.cause !== current && guard < 10) {
+        current = current.cause!!
+        guard += 1
+    }
+    return current
+}
+
+/**
+ * 缩略图失败日志：包含异常链，便于从 logcat 直接定位。
+ */
+private fun logThumbError(
+    throwable: Throwable?,
+    photoUid: String,
+    cloudPath: String?,
+    retry: Int
+) {
+    if (throwable == null) {
+        Log.e(ThumbLogTag, "thumb load failed: uid=$photoUid retry=$retry cause=<null>")
+        return
+    }
+    val chain = buildString {
+        var current: Throwable? = throwable
+        var index = 0
+        while (current != null && index < 10) {
+            if (index > 0) append(" <- ")
+            append(current.javaClass.simpleName)
+            val msg = current.message.orEmpty().trim()
+            if (msg.isNotBlank()) {
+                append(": ")
+                append(msg)
+            }
+            current = current.cause
+            index += 1
+        }
+    }
+    Log.e(
+        ThumbLogTag,
+        "thumb load failed: uid=$photoUid retry=$retry path=${cloudPath.orEmpty()} chain=$chain",
+        throwable
+    )
+}
+
+@Composable
+private fun LocalThumbnailImage(
+    context: android.content.Context,
+    localUri: String,
+    thumbSizePx: Int,
+    contentDescription: String
+) {
+    val cacheKey = remember(localUri, thumbSizePx) { "$localUri@$thumbSizePx" }
+    var bitmap by remember(cacheKey) { mutableStateOf(LocalThumbCache.get(cacheKey)) }
+    var fallbackToAsyncImage by remember(cacheKey) { mutableStateOf(false) }
+    val uri = remember(localUri) { runCatching { Uri.parse(localUri) }.getOrNull() }
+    // 本地缩略图加载完成后做轻量淡入，避免画面跳变。
+    val bitmapAlpha by animateFloatAsState(
+        targetValue = if (bitmap != null) 1f else 0f,
+        animationSpec = tween(durationMillis = 180),
+        label = "local_thumb_alpha"
+    )
+
+    LaunchedEffect(cacheKey, uri) {
+        if (bitmap != null || fallbackToAsyncImage) return@LaunchedEffect
+        val loaded = loadLocalThumbnailBitmap(context, uri, thumbSizePx)
+        if (loaded != null) {
+            LocalThumbCache.put(cacheKey, loaded)
+            bitmap = loaded
+        } else {
+            // 兜底：系统缩略图不可用时回退到常规 AsyncImage 路径。
+            fallbackToAsyncImage = true
+        }
+    }
+
+    when {
+        bitmap != null -> {
+            Image(
+                bitmap = bitmap!!.asImageBitmap(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = bitmapAlpha }
+            )
+        }
+
+        fallbackToAsyncImage -> {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(localUri)
+                    .crossfade(180)
+                    .allowHardware(true)
+                    .precision(Precision.INEXACT)
+                    .scale(Scale.FILL)
+                    .size(thumbSizePx, thumbSizePx)
+                    .build(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        else -> {
+            // 加载期间保留占位背景，减少闪烁。
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            )
+        }
+    }
+}
+
+private suspend fun loadLocalThumbnailBitmap(
+    context: android.content.Context,
+    uri: Uri?,
+    thumbSizePx: Int
+): Bitmap? = withContext(Dispatchers.IO) {
+    if (uri == null) return@withContext null
+    runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.contentResolver.loadThumbnail(
+                uri,
+                Size(thumbSizePx.coerceAtLeast(1), thumbSizePx.coerceAtLeast(1)),
+                null
+            )
+        } else {
+            null
+        }
+    }.getOrNull()
 }
 
 @Composable
@@ -1470,10 +1889,14 @@ private fun GroupModeSegment(
     onModeChange: (GroupMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // 分组控件跟随系统主题，避免固定深色导致文字风格割裂。
+    val segmentBackground = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f)
+    val selectedBackground = MaterialTheme.colorScheme.surface
+    val textColor = MaterialTheme.colorScheme.onSurface
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        color = SegmentedBackground
+        color = segmentBackground
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
@@ -1482,21 +1905,29 @@ private fun GroupModeSegment(
             SegmentButton(
                 text = "天",
                 selected = currentMode == GroupMode.DAY,
+                selectedColor = selectedBackground,
+                textColor = textColor,
                 onClick = { onModeChange(GroupMode.DAY) }
             )
             SegmentButton(
                 text = "周",
                 selected = currentMode == GroupMode.WEEK,
+                selectedColor = selectedBackground,
+                textColor = textColor,
                 onClick = { onModeChange(GroupMode.WEEK) }
             )
             SegmentButton(
                 text = "月",
                 selected = currentMode == GroupMode.MONTH,
+                selectedColor = selectedBackground,
+                textColor = textColor,
                 onClick = { onModeChange(GroupMode.MONTH) }
             )
             SegmentButton(
                 text = "年",
                 selected = currentMode == GroupMode.YEAR,
+                selectedColor = selectedBackground,
+                textColor = textColor,
                 onClick = { onModeChange(GroupMode.YEAR) }
             )
         }
@@ -1507,16 +1938,18 @@ private fun GroupModeSegment(
 private fun SegmentButton(
     text: String,
     selected: Boolean,
+    selectedColor: Color,
+    textColor: Color,
     onClick: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) SegmentSelected else Color.Transparent,
+        color = if (selected) selectedColor else Color.Transparent,
         modifier = Modifier.clickable(onClick = onClick)
     ) {
         Text(
             text = text,
-            color = SegmentText,
+            color = textColor,
             style = MaterialTheme.typography.bodyMedium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -1530,21 +1963,27 @@ private fun FooterIndicator(
     loading: Boolean,
     hasMore: Boolean
 ) {
-    if (!loading || !hasMore) {
+    if (!hasMore) {
         Spacer(modifier = Modifier.height(1.dp))
         return
     }
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 10.dp),
+            .height(38.dp),
         contentAlignment = Alignment.Center
     ) {
-        CircularProgressIndicator(
-            modifier = Modifier.size(18.dp),
-            strokeWidth = 2.dp,
-            color = Color(0xFF9EE5B0)
-        )
+        AnimatedVisibility(
+            visible = loading,
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = Color(0xFF9EE5B0)
+            )
+        }
     }
 }
 
@@ -1554,16 +1993,34 @@ private fun InfinitePagingEffect(
     entrySize: Int,
     loading: Boolean,
     loadingMore: Boolean,
+    enabled: Boolean,
     hasMore: Boolean,
     onLoadMore: () -> Unit
 ) {
     val latestLoadMore by rememberUpdatedState(newValue = onLoadMore)
-    LaunchedEffect(gridState, entrySize, loading, loadingMore, hasMore) {
+    LaunchedEffect(gridState, entrySize, loading, loadingMore, enabled, hasMore) {
+        if (!enabled) return@LaunchedEffect
+        fun shouldTriggerNow(lastIndex: Int): Boolean {
+            return entrySize > 0 && lastIndex >= entrySize - 9
+        }
+
+        // 关键：当用户停在底部时，snapshotFlow 可能没有新滚动事件。
+        // 每次 effect 重启（尤其 loadingMore true -> false）先做一次即时检查，保证能连续补页。
+        val immediateLastIndex = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+        if (
+            shouldTriggerNow(immediateLastIndex) &&
+            !loading &&
+            !loadingMore &&
+            hasMore
+        ) {
+            latestLoadMore()
+        }
+
         snapshotFlow {
             gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
             .map { lastIndex ->
-                entrySize > 0 && lastIndex >= entrySize - 9
+                shouldTriggerNow(lastIndex)
             }
             .distinctUntilChanged()
             .filter { shouldTrigger -> shouldTrigger }
@@ -1618,6 +2075,14 @@ private data class WallPhoto(
     override val key: String
 ) : WallEntry
 
+private data class WallPlaceholder(
+    val groupKey: String,
+    val dayKey: String,
+    val ordinal: Int,
+    val cloudGlobalIndex: Long?,
+    override val key: String
+) : WallEntry
+
 private data class TimelineRange(
     val minDay: LocalDate, // 时间轴起点（含）
     val maxDay: LocalDate, // 时间轴终点（含）
@@ -1625,96 +2090,164 @@ private data class TimelineRange(
 )
 
 /**
- * 时间轴索引（按“全量照片序号”映射滑块比例）。
+ * 照片日期时间轴索引（最新 -> 最旧）。
  *
  * 设计目标：
- * - 日期可能不连续（例如 9 月直接跳到 4 月），但照片序列是连续的；
- * - 滑块应代表“全量照片进度”，而不是“连续日期进度”。
+ * - 仅包含“有照片”的日期槽位；
+ * - 滑块仅在这些日期上定位；
+ * - 按日期等距映射，不按照片数量加权。
  */
-private data class TimelinePhotoIndex(
-    val totalPhotos: Int, // 全量照片数
-    val dayKeysDesc: List<String>, // 日期桶（最新 -> 最旧），格式 yyyy-MM-dd
-    val cumulativeEnds: IntArray, // 前缀和（不含 0），用于 index -> day 二分查找
-    val dayStartIndex: Map<String, Int> // day -> 当天在全局照片序列中的起始序号（0=最新）
+private data class ContinuousDayTimelineIndex(
+    val dayKeysDesc: List<String>, // 日期键（最新 -> 最旧）
+    val dayIndexByKey: Map<String, Int> // day -> 日期槽位索引
 ) {
+    val totalDays: Int
+        get() = dayKeysDesc.size
+
     fun dayForIndex(index: Int): String? {
-        if (totalPhotos <= 0 || dayKeysDesc.isEmpty()) return null
-        val safe = index.coerceIn(0, totalPhotos - 1)
-        // 找到第一个 cumulativeEnd > index 的桶
-        var lo = 0
-        var hi = cumulativeEnds.size - 1
-        var ans = -1
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (safe < cumulativeEnds[mid]) {
-                ans = mid
-                hi = mid - 1
-            } else {
-                lo = mid + 1
-            }
-        }
-        return if (ans in dayKeysDesc.indices) dayKeysDesc[ans] else null
+        if (dayKeysDesc.isEmpty()) return null
+        val safe = index.coerceIn(0, dayKeysDesc.lastIndex)
+        return dayKeysDesc[safe]
     }
 
     fun ratioForDayKey(dayKey: String?): Float {
-        if (totalPhotos <= 1) return 0f
-        val startIndex = dayStartIndex[dayKey] ?: return 0f
-        return (startIndex.toFloat() / (totalPhotos - 1).toFloat()).coerceIn(0f, 1f)
+        if (dayKeysDesc.size <= 1 || dayKey.isNullOrBlank()) return 0f
+        val dayIndex = dayIndexByKey[dayKey] ?: return 0f
+        return (dayIndex.toFloat() / (dayKeysDesc.size - 1).toFloat()).coerceIn(0f, 1f)
     }
 }
 
-private fun buildTimelinePhotoIndex(
-    days: List<PhotoTimelineDayItem>,
-    totalPhotosFromApi: Int
-): TimelinePhotoIndex? {
-    if (days.isEmpty()) return null
-    // 后端目前按 day ASC 返回，这里统一按 day DESC（最新->最旧）处理。
-    val sortedDesc = days
-        .filter { it.day.isNotBlank() && it.count > 0 }
-        .sortedByDescending { it.day }
-    if (sortedDesc.isEmpty()) return null
-
-    val cumulativeEnds = IntArray(sortedDesc.size)
-    val dayKeysDesc = ArrayList<String>(sortedDesc.size)
-    val dayStartIndex = LinkedHashMap<String, Int>(sortedDesc.size)
-
-    var sum = 0
-    for ((i, item) in sortedDesc.withIndex()) {
-        val start = sum
-        sum += item.count.coerceAtLeast(0)
-        cumulativeEnds[i] = sum
-        dayKeysDesc.add(item.day)
-        dayStartIndex[item.day] = start
+private fun buildContinuousDayTimelineIndex(
+    slots: List<UnifiedTimelineDaySlot>
+): ContinuousDayTimelineIndex? {
+    val nonEmptySlots = slots.filter { it.totalCount > 0 }
+    if (nonEmptySlots.isEmpty()) return null
+    val dayKeysDesc = nonEmptySlots.map { it.day }
+    val dayIndexByKey = LinkedHashMap<String, Int>(dayKeysDesc.size)
+    dayKeysDesc.forEachIndexed { index, day ->
+        dayIndexByKey.putIfAbsent(day, index)
     }
-    val total = when {
-        totalPhotosFromApi > 0 -> totalPhotosFromApi
-        else -> sum
-    }.coerceAtLeast(0)
-
-    if (total <= 0) return null
-    return TimelinePhotoIndex(
-        totalPhotos = total,
+    return ContinuousDayTimelineIndex(
         dayKeysDesc = dayKeysDesc,
-        cumulativeEnds = cumulativeEnds,
-        dayStartIndex = dayStartIndex
+        dayIndexByKey = dayIndexByKey
     )
 }
 
-private fun buildWallEntries(photos: List<UnifiedPhotoItem>, mode: GroupMode): List<WallEntry> {
-    if (photos.isEmpty()) return emptyList()
+private fun buildWallEntries(
+    photos: List<UnifiedPhotoItem>,
+    mode: GroupMode,
+    timelineDays: List<UnifiedTimelineDaySlot>
+): List<WallEntry> {
+    if (photos.isEmpty() && timelineDays.isEmpty()) return emptyList()
     if (mode == GroupMode.NONE) {
-        return photos.map { WallPhoto(it, "photo-${it.uid}") }
+        val loadedCloudIndexByDay = linkedMapOf<String, MutableSet<Long>>()
+        photos.forEach { photo ->
+            if (photo.cloudPhotoId != null && photo.cloudGlobalIndex != null) {
+                val dayKey = groupKey(photo.modifiedTs, GroupMode.DAY)
+                loadedCloudIndexByDay.getOrPut(dayKey) { linkedSetOf() }.add(photo.cloudGlobalIndex)
+            }
+        }
+        val placeholders = timelineDays
+            .sortedByDescending { it.day }
+            .flatMap { slot ->
+                val cloudTotal = slot.cloudCount.coerceAtLeast(0)
+                val dayStart = slot.cloudStartIndex
+                if (cloudTotal <= 0 || dayStart == null) return@flatMap emptyList()
+                val loadedSet = loadedCloudIndexByDay[slot.day].orEmpty()
+                (0 until cloudTotal).mapNotNull { offset ->
+                    val cloudIndex = dayStart + offset.toLong()
+                    if (loadedSet.contains(cloudIndex)) return@mapNotNull null
+                    WallPlaceholder(
+                        groupKey = "all",
+                        dayKey = slot.day,
+                        ordinal = offset,
+                        cloudGlobalIndex = cloudIndex,
+                        key = "placeholder-all-${slot.day}-$offset"
+                    )
+                }
+            }
+        return photos.map { WallPhoto(it, "photo-${it.uid}") } + placeholders
     }
 
-    val grouped = linkedMapOf<String, MutableList<UnifiedPhotoItem>>()
+    val grouped = linkedMapOf<String, MutableList<UnifiedPhotoItem>>() // 分组内真实照片
     photos.forEach { photo ->
         val key = groupKey(photo.modifiedTs, mode)
         grouped.getOrPut(key) { mutableListOf() }.add(photo)
     }
 
-    return grouped.flatMap { (key, items) ->
+    val timelineDaysByGroup = linkedMapOf<String, MutableList<UnifiedTimelineDaySlot>>() // 分组内日期槽位
+    timelineDays.forEach { slot ->
+        val cloudCount = slot.cloudCount.coerceAtLeast(0)
+        if (cloudCount <= 0) return@forEach
+        val group = groupKeyFromDay(slot.day, mode)
+        timelineDaysByGroup.getOrPut(group) { mutableListOf() }.add(slot)
+    }
+
+    val loadedCloudIndexByDay = linkedMapOf<String, MutableSet<Long>>() // 每日已加载云端全局索引
+    photos.forEach { photo ->
+        if (photo.cloudPhotoId != null && photo.cloudGlobalIndex != null) {
+            val dayKey = groupKey(photo.modifiedTs, GroupMode.DAY)
+            loadedCloudIndexByDay.getOrPut(dayKey) { linkedSetOf() }.add(photo.cloudGlobalIndex)
+        }
+    }
+
+    val allGroupKeys = linkedSetOf<String>()
+    allGroupKeys.addAll(grouped.keys)
+    allGroupKeys.addAll(timelineDaysByGroup.keys)
+    if (allGroupKeys.isEmpty()) return emptyList()
+
+    // 分组键使用 yyyy / yyyy-MM / yyyy-Wxx / yyyy-MM-dd，可按字符串降序保持“新 -> 旧”。
+    val orderedGroupKeys = allGroupKeys.toList().sortedDescending()
+
+    return orderedGroupKeys.flatMap { key ->
+        val items = grouped[key].orEmpty()
+        val daySlots = timelineDaysByGroup[key]
+            .orEmpty()
+            .sortedByDescending { it.day }
+
+        // 占位按“天”展开，并映射云端全局索引，便于按可见区域做按需加载。
+        val placeholders = mutableListOf<WallPlaceholder>()
+        daySlots.forEach { slot ->
+            val dayKey = slot.day
+            val cloudTotal = slot.cloudCount.coerceAtLeast(0)
+            val dayStart = slot.cloudStartIndex
+            if (cloudTotal <= 0 || dayStart == null) return@forEach
+            val loadedSet = loadedCloudIndexByDay[dayKey].orEmpty()
+            repeat(cloudTotal) { idx ->
+                val cloudIndex = dayStart + idx.toLong()
+                if (loadedSet.contains(cloudIndex)) return@repeat
+                placeholders.add(
+                    WallPlaceholder(
+                        groupKey = key,
+                        dayKey = dayKey,
+                        ordinal = idx,
+                        cloudGlobalIndex = cloudIndex,
+                        key = "placeholder-$key-$dayKey-$idx"
+                    )
+                )
+            }
+        }
+
         listOf(WallHeader(title = groupTitle(key, mode), key = "header-$key")) +
-            items.map { WallPhoto(it, "photo-${it.uid}") }
+            items.map { WallPhoto(it, "photo-${it.uid}") } +
+            placeholders
+    }
+}
+
+private fun groupKeyFromDay(dayKey: String, mode: GroupMode): String {
+    val date = parseDayKey(dayKey) ?: return dayKey
+    return when (mode) {
+        GroupMode.DAY -> dayKey
+        GroupMode.WEEK -> {
+            val weekFields = WeekFields.ISO
+            val year = date.get(weekFields.weekBasedYear())
+            val week = date.get(weekFields.weekOfWeekBasedYear())
+            "$year-W${week.toString().padStart(2, '0')}"
+        }
+
+        GroupMode.MONTH -> date.format(DateTimeFormatter.ofPattern("yyyy-MM"))
+        GroupMode.YEAR -> date.year.toString()
+        GroupMode.NONE -> "all"
     }
 }
 
@@ -1742,7 +2275,8 @@ private fun groupTitle(key: String, mode: GroupMode): String {
     return when (mode) {
         GroupMode.DAY -> {
             val date = java.time.LocalDate.parse(key)
-            date.format(DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
+            // 按日分组标题显示完整年月日，避免跨年时歧义。
+            date.format(DateTimeFormatter.ofPattern("yyyy年M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
         }
 
         GroupMode.WEEK -> {
@@ -1818,14 +2352,23 @@ private fun resolveCurrentVisibleDayKey(
     gridState: LazyGridState
 ): String? {
     if (entries.isEmpty()) return null
+    // 占位与真实照片都映射到“天”，避免云端尚未落图时滑块锚点漂移。
+    fun dayKeyOf(entry: WallEntry): String? {
+        return when (entry) {
+            is WallPhoto -> groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+            is WallPlaceholder -> entry.dayKey
+            else -> null
+        }
+    }
     // 先用当前可见区域内“最靠上”的照片项作为锚点，避免分页加载时索引推断抖动。
     val visibleItems = gridState.layoutInfo.visibleItemsInfo
         .sortedBy { it.index }
     for (item in visibleItems) {
-        val safeIndex = item.index.coerceIn(0, entries.lastIndex)
-        val entry = entries[safeIndex]
-        if (entry is WallPhoto) {
-            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        if (item.index !in entries.indices) continue
+        val entry = entries[item.index]
+        val dayKey = dayKeyOf(entry)
+        if (!dayKey.isNullOrBlank()) {
+            return dayKey
         }
     }
 
@@ -1833,21 +2376,165 @@ private fun resolveCurrentVisibleDayKey(
     // 兜底：从当前位置向上找，保持与置顶日期条一致的稳定方向。
     for (index in safeFirstIndex downTo 0) {
         val entry = entries[index]
-        if (entry is WallPhoto) {
-            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        val dayKey = dayKeyOf(entry)
+        if (!dayKey.isNullOrBlank()) {
+            return dayKey
         }
     }
     // 最后再向下找，防止首屏全是分组头时拿不到日期。
     for (index in safeFirstIndex..entries.lastIndex) {
         val entry = entries[index]
-        if (entry is WallPhoto) {
-            return groupKey(entry.photo.modifiedTs, GroupMode.DAY)
+        val dayKey = dayKeyOf(entry)
+        if (!dayKey.isNullOrBlank()) {
+            return dayKey
         }
     }
     return null
 }
 
+private fun resolveCurrentVisiblePhotoIndex(
+    entries: List<WallEntry>,
+    gridState: LazyGridState,
+    photoIndexByMatchKey: Map<String, Int>
+): Int? {
+    if (entries.isEmpty() || photoIndexByMatchKey.isEmpty()) return null
+    val visibleItems = gridState.layoutInfo.visibleItemsInfo.sortedBy { it.index }
+    for (item in visibleItems) {
+        if (item.index !in entries.indices) continue
+        val entry = entries[item.index]
+        if (entry is WallPhoto) {
+            val photoIndex = photoIndexByMatchKey[entry.photo.matchKey]
+            if (photoIndex != null) return photoIndex
+        }
+    }
+
+    val safeFirstIndex = gridState.firstVisibleItemIndex.coerceIn(0, entries.lastIndex)
+    for (index in safeFirstIndex downTo 0) {
+        val entry = entries[index]
+        if (entry is WallPhoto) {
+            val photoIndex = photoIndexByMatchKey[entry.photo.matchKey]
+            if (photoIndex != null) return photoIndex
+        }
+    }
+    for (index in safeFirstIndex..entries.lastIndex) {
+        val entry = entries[index]
+        if (entry is WallPhoto) {
+            val photoIndex = photoIndexByMatchKey[entry.photo.matchKey]
+            if (photoIndex != null) return photoIndex
+        }
+    }
+    return null
+}
+
+/**
+ * 解析当前可见区域对应的云端全局索引范围（0=最新）。
+ * 规则：优先使用可见项中的云端照片/占位索引；若可见区没有索引，则向邻近条目兜底查找。
+ */
+private fun resolveVisibleCloudIndexRange(
+    entries: List<WallEntry>,
+    gridState: LazyGridState
+): LongRange? {
+    if (entries.isEmpty()) return null
+    val visible = gridState.layoutInfo.visibleItemsInfo.sortedBy { it.index }
+    val visibleIndexes = visible.mapNotNull { item ->
+        if (item.index !in entries.indices) return@mapNotNull null
+        when (val entry = entries[item.index]) {
+            is WallPhoto -> entry.photo.cloudGlobalIndex
+            is WallPlaceholder -> entry.cloudGlobalIndex
+            else -> null
+        }
+    }
+    if (visibleIndexes.isNotEmpty()) {
+        val min = visibleIndexes.minOrNull() ?: return null
+        val max = visibleIndexes.maxOrNull() ?: return null
+        return min..max
+    }
+
+    val anchor = gridState.firstVisibleItemIndex.coerceIn(0, entries.lastIndex)
+    for (index in anchor downTo 0) {
+        val cloudIndex = when (val entry = entries[index]) {
+            is WallPhoto -> entry.photo.cloudGlobalIndex
+            is WallPlaceholder -> entry.cloudGlobalIndex
+            else -> null
+        }
+        if (cloudIndex != null) return cloudIndex..cloudIndex
+    }
+    for (index in anchor..entries.lastIndex) {
+        val cloudIndex = when (val entry = entries[index]) {
+            is WallPhoto -> entry.photo.cloudGlobalIndex
+            is WallPlaceholder -> entry.cloudGlobalIndex
+            else -> null
+        }
+        if (cloudIndex != null) return cloudIndex..cloudIndex
+    }
+    return null
+}
+
+/**
+ * 控制可见区上报频率：仅当区间变化足够大或不再重叠时才触发。
+ */
+private fun shouldDispatchVisibleCloudRange(
+    previous: LongRange?,
+    next: LongRange,
+    minShift: Long
+): Boolean {
+    if (previous == null) return true
+    val safeShift = minShift.coerceAtLeast(1L)
+    val edgeShift = max(
+        abs(next.first - previous.first),
+        abs(next.last - previous.last)
+    )
+    val nonOverlap = next.last < previous.first || next.first > previous.last
+    return nonOverlap || edgeShift >= safeShift
+}
+
+private fun resolveCurrentVisiblePhotoProgress(
+    entries: List<WallEntry>,
+    gridState: LazyGridState,
+    photoIndexByMatchKey: Map<String, Int>
+): Float? {
+    if (entries.isEmpty() || photoIndexByMatchKey.isEmpty()) return null
+    if (!gridState.canScrollBackward) return 0f
+    val maxIndex = (photoIndexByMatchKey.size - 1).coerceAtLeast(0)
+    // 关键：LazyGrid 里 footer 是“额外 item”，index = entries.size。
+    // 当 footer 出现在可见区域，说明列表已经到达末端附近。此时直接钉住最大进度，避免加载/布局抖动导致回弹。
+    val footerIndex = entries.size
+    val visibleItems = gridState.layoutInfo.visibleItemsInfo
+    if (visibleItems.any { it.index == footerIndex }) return maxIndex.toFloat()
+    if (!gridState.canScrollForward) return maxIndex.toFloat()
+
+    data class VisiblePhotoAnchor(
+        val photoIndex: Int,
+        val offsetY: Int,
+        val height: Int
+    )
+
+    val anchors = visibleItems
+        .sortedWith(compareBy({ it.offset.y }, { it.index }))
+        .mapNotNull { item ->
+            if (item.index !in entries.indices) return@mapNotNull null
+            val entry = entries[item.index]
+            if (entry !is WallPhoto) return@mapNotNull null
+            val photoIndex = photoIndexByMatchKey[entry.photo.matchKey] ?: return@mapNotNull null
+            VisiblePhotoAnchor(
+                photoIndex = photoIndex,
+                offsetY = item.offset.y,
+                height = item.size.height.coerceAtLeast(1)
+            )
+        }
+    if (anchors.isEmpty()) {
+        return resolveCurrentVisiblePhotoIndex(entries, gridState, photoIndexByMatchKey)?.toFloat()
+    }
+
+    val first = anchors.first()
+    val second = anchors.firstOrNull { it.photoIndex > first.photoIndex }
+    val rowProgress = (-first.offsetY.toFloat() / first.height.toFloat()).coerceIn(0f, 1f)
+    val endIndex = second?.photoIndex ?: first.photoIndex
+    return first.photoIndex.toFloat() + (endIndex - first.photoIndex).toFloat() * rowProgress
+}
+
 private fun buildScrubberBubbleLabel(dayKey: String): String {
+    if (dayKey.isBlank()) return "未知日期"
     val day = parseDayKey(dayKey) ?: return dayKey
     return day.format(DateTimeFormatter.ofPattern("yyyy年M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
 }

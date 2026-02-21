@@ -1,5 +1,7 @@
 package com.example.photoapp.ui.components
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -38,9 +40,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -52,8 +56,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
@@ -62,13 +69,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.photoapp.data.api.ApiConfig
@@ -97,9 +106,15 @@ fun ImmersivePhotoViewer(
     startIndex: Int,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    launchBoundsInWindow: Rect? = null,
     adminToken: String? = null
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val viewerBackgroundColor = MaterialTheme.colorScheme.background
+    // 详情页顶部/底部导航与系统栏统一使用同一主色。
+    val chromeBarColor = MaterialTheme.colorScheme.surface
+    val chromeContentColor = MaterialTheme.colorScheme.onSurface
     val pagerState = rememberPagerState(
         initialPage = startIndex,
         pageCount = { photos.size }
@@ -118,15 +133,15 @@ fun ImmersivePhotoViewer(
 
     // 背景透明度 (下滑关闭时渐变)
     var backgroundAlpha by remember { mutableFloatStateOf(1f) }
+    // 详情容器尺寸：用于把缩略图窗口坐标映射到全屏过渡矩阵。
+    var viewerSize by remember { mutableStateOf(IntSize.Zero) }
 
     // 进入/退出过渡动画
-    val enterScale = remember { Animatable(0.85f) }
     val enterAlpha = remember { Animatable(0f) }
     // 入场时缩略图放大过渡进度：0 -> 1
     val thumbRevealProgress = remember { Animatable(0f) }
 
     LaunchedEffect(Unit) {
-        launch { enterScale.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
         launch { enterAlpha.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
         launch { thumbRevealProgress.animateTo(1f, tween(280, easing = FastOutSlowInEasing)) }
     }
@@ -135,7 +150,6 @@ fun ImmersivePhotoViewer(
     val animatedDismiss: () -> Unit = remember(onDismiss) {
         {
             scope.launch {
-                launch { enterScale.animateTo(0.85f, tween(220, easing = FastOutSlowInEasing)) }
                 launch { enterAlpha.animateTo(0f, tween(220, easing = FastOutSlowInEasing)) }
             }.invokeOnCompletion { onDismiss() }
         }
@@ -181,31 +195,70 @@ fun ImmersivePhotoViewer(
         }
     }
 
-    Dialog(
-        onDismissRequest = animatedDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            dismissOnClickOutside = false,
-            dismissOnBackPress = true
-        )
+    // 详情页显示时，同步系统栏颜色，避免与详情背景割裂。
+    if (!view.isInEditMode) {
+        // 点击后显示系统栏；默认沉浸隐藏。
+        val showSystemBars = controlsVisible || detailVisible
+        DisposableEffect(view, viewerBackgroundColor, chromeBarColor, showSystemBars) {
+            val window = (view.context as Activity).window
+            val controller = WindowCompat.getInsetsController(window, view)
+            val oldStatusBarColor = window.statusBarColor
+            val oldNavigationBarColor = window.navigationBarColor
+            val oldLightStatus = controller.isAppearanceLightStatusBars
+            val oldLightNav = controller.isAppearanceLightNavigationBars
+            val oldBehavior = controller.systemBarsBehavior
+            val barsType = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
+
+            // 隐藏状态下保持可手势临时呼出，显示状态下保持常规行为。
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            if (showSystemBars) {
+                val targetColor = chromeBarColor.toArgb()
+                val useDarkIcons = chromeBarColor.luminance() > 0.5f
+                window.statusBarColor = targetColor
+                window.navigationBarColor = targetColor
+                controller.isAppearanceLightStatusBars = useDarkIcons
+                controller.isAppearanceLightNavigationBars = useDarkIcons
+                controller.show(barsType)
+            } else {
+                val targetColor = viewerBackgroundColor.toArgb()
+                val useDarkIcons = viewerBackgroundColor.luminance() > 0.5f
+                window.statusBarColor = targetColor
+                window.navigationBarColor = targetColor
+                controller.isAppearanceLightStatusBars = useDarkIcons
+                controller.isAppearanceLightNavigationBars = useDarkIcons
+                controller.hide(barsType)
+            }
+
+            onDispose {
+                window.statusBarColor = oldStatusBarColor
+                window.navigationBarColor = oldNavigationBarColor
+                controller.isAppearanceLightStatusBars = oldLightStatus
+                controller.isAppearanceLightNavigationBars = oldLightNav
+                controller.systemBarsBehavior = oldBehavior
+                controller.show(barsType)
+            }
+        }
+    }
+
+    BackHandler(onBack = animatedDismiss)
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { viewerSize = it }
+            .background(viewerBackgroundColor.copy(alpha = backgroundAlpha))
+            .graphicsLayer {
+                alpha = enterAlpha.value
+            }
     ) {
-        Box(
-            modifier = modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = backgroundAlpha))
-                .graphicsLayer {
-                    scaleX = enterScale.value
-                    scaleY = enterScale.value
-                    alpha = enterAlpha.value
-                }
-        ) {
+            val launchOverlayVisible = thumbRevealProgress.value < 0.999f
             // 图片分页器
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        alpha = thumbRevealProgress.value
+                        // 共享元素阶段只显示缩略图放大，完成后再切到详情内容。
+                        alpha = if (launchOverlayVisible) 0f else 1f
                     },
                 userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
@@ -239,21 +292,55 @@ fun ImmersivePhotoViewer(
             }
 
             val launchPhoto = photos.getOrNull(startIndex)
-            if (launchPhoto != null && thumbRevealProgress.value < 0.999f) {
+            if (launchPhoto != null && launchOverlayVisible) {
+                val launchModel = buildViewerThumbModel(launchPhoto, adminToken)
+                    ?: buildViewerImageModel(launchPhoto, adminToken)
+                val containerW = viewerSize.width.toFloat().coerceAtLeast(1f)
+                val containerH = viewerSize.height.toFloat().coerceAtLeast(1f)
+                val hasLaunchBounds = launchBoundsInWindow != null &&
+                    launchBoundsInWindow.width > 1f &&
+                    launchBoundsInWindow.height > 1f &&
+                    viewerSize.width > 0 &&
+                    viewerSize.height > 0
+                val startScaleX = if (hasLaunchBounds) {
+                    (launchBoundsInWindow!!.width / containerW).coerceIn(0.01f, 1f)
+                } else {
+                    1f
+                }
+                val startScaleY = if (hasLaunchBounds) {
+                    (launchBoundsInWindow!!.height / containerH).coerceIn(0.01f, 1f)
+                } else {
+                    1f
+                }
+                val startTranslateX = if (hasLaunchBounds) {
+                    launchBoundsInWindow!!.left + launchBoundsInWindow.width / 2f - containerW / 2f
+                } else {
+                    0f
+                }
+                val startTranslateY = if (hasLaunchBounds) {
+                    launchBoundsInWindow!!.top + launchBoundsInWindow.height / 2f - containerH / 2f
+                } else {
+                    0f
+                }
+                val transitionProgress = thumbRevealProgress.value.coerceIn(0f, 1f)
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(buildViewerImageModel(launchPhoto, adminToken))
+                        .data(launchModel)
                         .allowHardware(false)
                         .crossfade(false)
                         .build(),
                     contentDescription = launchPhoto.fileName,
-                    contentScale = ContentScale.Crop,
+                    // 与详情主图保持同样的 Fit 策略，过渡更自然。
+                    contentScale = if (hasLaunchBounds) ContentScale.Crop else ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
-                            scaleX = lerpFloat(0.34f, 1f, thumbRevealProgress.value)
-                            scaleY = lerpFloat(0.34f, 1f, thumbRevealProgress.value)
-                            alpha = 1f - thumbRevealProgress.value
+                            // 共享元素：从被点击缩略图位置放大到全屏。
+                            scaleX = lerpFloat(startScaleX, 1f, transitionProgress)
+                            scaleY = lerpFloat(startScaleY, 1f, transitionProgress)
+                            translationX = lerpFloat(startTranslateX, 0f, transitionProgress)
+                            translationY = lerpFloat(startTranslateY, 0f, transitionProgress)
+                            alpha = 1f
                         }
                 )
             }
@@ -270,6 +357,8 @@ fun ImmersivePhotoViewer(
                     totalCount = photos.size,
                     photoName = photos.getOrNull(pagerState.currentPage)?.fileName ?: "",
                     onClose = animatedDismiss,
+                    containerColor = chromeBarColor,
+                    contentColor = chromeContentColor,
                     modifier = Modifier.statusBarsPadding()
                 )
             }
@@ -283,32 +372,10 @@ fun ImmersivePhotoViewer(
             ) {
                 ViewerBottomBar(
                     photo = photos.getOrNull(pagerState.currentPage),
+                    containerColor = chromeBarColor,
+                    contentColor = chromeContentColor,
                     modifier = Modifier.navigationBarsPadding()
                 )
-            }
-
-            // 页码指示器
-            AnimatedVisibility(
-                visible = !controlsVisible && photos.size > 1,
-                enter = fadeIn(),
-                exit = fadeOut(),
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 16.dp)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.6f),
-                    modifier = Modifier.statusBarsPadding()
-                ) {
-                    Text(
-                        text = "${pagerState.currentPage + 1} / ${photos.size}",
-                        color = Color.White,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-                }
             }
 
             val currentPhoto = photos.getOrNull(pagerState.currentPage)
@@ -325,10 +392,11 @@ fun ImmersivePhotoViewer(
                     loading = metaLoading,
                     error = metaError,
                     onClose = { detailVisible = false },
+                    containerColor = chromeBarColor,
+                    contentColor = chromeContentColor,
                     modifier = Modifier.navigationBarsPadding()
                 )
             }
-        }
     }
 }
 
@@ -788,20 +856,53 @@ private fun ZoomableImageUnified(
             ),
         contentAlignment = Alignment.Center
     ) {
-        // 云端详情优先使用 viewer 预览（带 token），避免未授权与超大原图加载失败。
+        // 详情页内：先显示 thumb，viewer 就绪后直接切换到大图。
+        val thumbModelData = buildViewerThumbModel(photo, adminToken)
         val modelData = buildViewerImageModel(photo, adminToken)
+        var detailReady by remember(photo.uid) { mutableStateOf(false) }
+
+        if (thumbModelData != null && !detailReady) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(thumbModelData)
+                    .allowHardware(true)
+                    .crossfade(false)
+                    .build(),
+                contentDescription = photo.fileName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offsetX
+                        translationY = offsetY + dismissOffsetY.value
+                    }
+            )
+        }
+
         AsyncImage(
             model = ImageRequest.Builder(context)
                 .data(modelData)
                 .allowHardware(false)
-                .crossfade(true)
+                .crossfade(false)
                 .build(),
+            onLoading = {
+                detailReady = false
+            },
             onSuccess = { state ->
+                detailReady = true
                 val drawable = state.result.drawable
                 sourceImageSize = IntSize(
                     width = drawable.intrinsicWidth.coerceAtLeast(0),
                     height = drawable.intrinsicHeight.coerceAtLeast(0)
                 )
+            },
+            onError = {
+                // 高清失败时保留缩略层，不让画面闪黑。
+                if (thumbModelData == null) {
+                    detailReady = true
+                }
             },
             contentDescription = photo.fileName,
             contentScale = ContentScale.Fit,
@@ -812,6 +913,8 @@ private fun ZoomableImageUnified(
                     scaleY = scale
                     translationX = offsetX
                     translationY = offsetY + dismissOffsetY.value
+                    // 有缩略图时等待 viewer 解码完成后再显示，避免半加载闪烁。
+                    alpha = if (detailReady || thumbModelData == null) 1f else 0f
                 }
         )
 
@@ -860,6 +963,20 @@ private fun lerpFloat(start: Float, end: Float, fraction: Float): Float {
     return start + (end - start) * fraction
 }
 
+private fun buildViewerThumbModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
+    if (!photo.localUri.isNullOrBlank()) {
+        return photo.localUri
+    }
+    if (photo.cloudPath.isNullOrBlank()) {
+        return null
+    }
+    return ApiConfig.buildPreviewUrl(
+        path = photo.cloudPath,
+        size = "thumb",
+        token = adminToken
+    )
+}
+
 // ===== 动画配置 =====
 
 private const val MIN_SCALE = 1f
@@ -892,11 +1009,13 @@ private fun ViewerTopBar(
     totalCount: Int,
     photoName: String,
     onClose: () -> Unit,
+    containerColor: Color,
+    contentColor: Color,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = Color.Black.copy(alpha = 0.7f)
+        color = containerColor
     ) {
         Row(
             modifier = Modifier
@@ -908,7 +1027,7 @@ private fun ViewerTopBar(
             IconButton(
                 onClick = onClose,
                 colors = IconButtonDefaults.iconButtonColors(
-                    contentColor = Color.White
+                    contentColor = contentColor
                 )
             ) {
                 Icon(
@@ -924,7 +1043,7 @@ private fun ViewerTopBar(
             ) {
                 Text(
                     text = photoName,
-                    color = Color.White,
+                    color = contentColor,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -932,7 +1051,7 @@ private fun ViewerTopBar(
                 )
                 Text(
                     text = "$currentIndex / $totalCount",
-                    color = Color.White.copy(alpha = 0.7f),
+                    color = contentColor.copy(alpha = 0.7f),
                     fontSize = 14.sp
                 )
             }
@@ -948,11 +1067,13 @@ private fun ViewerTopBar(
 @Composable
 private fun ViewerBottomBar(
     photo: UnifiedPhotoItem?,
+    containerColor: Color,
+    contentColor: Color,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = Color.Black.copy(alpha = 0.7f)
+        color = containerColor
     ) {
         Column(
             modifier = Modifier
@@ -962,7 +1083,7 @@ private fun ViewerBottomBar(
             photo?.let {
                 Text(
                     text = formatPhotoInfo(it),
-                    color = Color.White.copy(alpha = 0.8f),
+                    color = contentColor.copy(alpha = 0.8f),
                     fontSize = 14.sp
                 )
             }
@@ -977,11 +1098,13 @@ private fun PhotoMetaPanel(
     loading: Boolean,
     error: String?,
     onClose: () -> Unit,
+    containerColor: Color,
+    contentColor: Color,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = Color.Black.copy(alpha = 0.86f)
+        color = containerColor
     ) {
         Column(
             modifier = Modifier
@@ -996,13 +1119,13 @@ private fun PhotoMetaPanel(
             ) {
                 Text(
                     text = "照片详细信息",
-                    color = Color.White,
+                    color = contentColor,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
                 )
                 IconButton(
                     onClick = onClose,
-                    colors = IconButtonDefaults.iconButtonColors(contentColor = Color.White)
+                    colors = IconButtonDefaults.iconButtonColors(contentColor = contentColor)
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
@@ -1021,7 +1144,7 @@ private fun PhotoMetaPanel(
                     CircularProgressIndicator(
                         modifier = Modifier.size(22.dp),
                         strokeWidth = 2.dp,
-                        color = Color.White
+                        color = contentColor
                     )
                 }
             } else {
@@ -1048,27 +1171,27 @@ private fun PhotoMetaPanel(
                     null
                 }
 
-                MetaRow("文件名", meta?.fileName ?: photo?.fileName)
-                MetaRow("拍摄时间", meta?.dateTimeOriginal ?: photo?.let { formatPhotoDate(it.modifiedTs) })
-                MetaRow("文件大小", meta?.fileSize?.let { formatFileSize(it) } ?: photo?.let { formatFileSize(it.fileSize) })
-                MetaRow("分辨率", resolution)
-                MetaRow("相机", camera)
-                MetaRow("镜头", meta?.lensModel)
-                MetaRow("光圈", meta?.fNumber)
-                MetaRow("快门", meta?.exposureTime)
-                MetaRow("ISO", meta?.iso?.toString())
-                MetaRow("焦距", meta?.focalLength)
-                MetaRow("方向", meta?.orientation)
-                MetaRow("软件", meta?.software)
-                MetaRow("坐标", location)
-                MetaRow("文件路径", meta?.path ?: photo?.cloudPath)
+                MetaRow("文件名", meta?.fileName ?: photo?.fileName, contentColor)
+                MetaRow("拍摄时间", meta?.dateTimeOriginal ?: photo?.let { formatPhotoDate(it.modifiedTs) }, contentColor)
+                MetaRow("文件大小", meta?.fileSize?.let { formatFileSize(it) } ?: photo?.let { formatFileSize(it.fileSize) }, contentColor)
+                MetaRow("分辨率", resolution, contentColor)
+                MetaRow("相机", camera, contentColor)
+                MetaRow("镜头", meta?.lensModel, contentColor)
+                MetaRow("光圈", meta?.fNumber, contentColor)
+                MetaRow("快门", meta?.exposureTime, contentColor)
+                MetaRow("ISO", meta?.iso?.toString(), contentColor)
+                MetaRow("焦距", meta?.focalLength, contentColor)
+                MetaRow("方向", meta?.orientation, contentColor)
+                MetaRow("软件", meta?.software, contentColor)
+                MetaRow("坐标", location, contentColor)
+                MetaRow("文件路径", meta?.path ?: photo?.cloudPath, contentColor)
             }
         }
     }
 }
 
 @Composable
-private fun MetaRow(label: String, value: String?) {
+private fun MetaRow(label: String, value: String?, contentColor: Color) {
     if (value.isNullOrBlank()) return
     Row(
         modifier = Modifier
@@ -1079,13 +1202,13 @@ private fun MetaRow(label: String, value: String?) {
     ) {
         Text(
             text = label,
-            color = Color.White.copy(alpha = 0.72f),
+            color = contentColor.copy(alpha = 0.72f),
             fontSize = 13.sp,
             modifier = Modifier.padding(end = 12.dp)
         )
         Text(
             text = value,
-            color = Color.White,
+            color = contentColor,
             fontSize = 13.sp,
             modifier = Modifier.weight(1f)
         )

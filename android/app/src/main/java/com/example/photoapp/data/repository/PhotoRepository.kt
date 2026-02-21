@@ -178,10 +178,51 @@ class PhotoRepository {
     }
 
     /**
+     * 列出照片轻量索引（管理员）
+     */
+    suspend fun adminListPhotosIndex(
+        token: String,
+        page: Int = 1,
+        pageSize: Int = 500
+    ): Result<PhotoIndexResponse> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.adminListPhotosIndex(
+                auth = ApiConfig.buildAuthHeader(token),
+                page = page,
+                pageSize = pageSize
+            )
+        }
+    }
+
+    /**
      * 获取图库时间轴（按天）
      */
     suspend fun adminPhotosTimeline(token: String, mode: String = "day"): Result<PhotoTimelineResponse> = withContext(Dispatchers.IO) {
         safeApiCall { api.adminPhotosTimeline(ApiConfig.buildAuthHeader(token), mode) }
+    }
+
+    /**
+     * 获取图库轻量按天索引（用于滑块）
+     */
+    suspend fun adminPhotosDayIndex(token: String): Result<PhotoDayIndexResponse> = withContext(Dispatchers.IO) {
+        safeApiCall { api.adminPhotosDayIndex(ApiConfig.buildAuthHeader(token)) }
+    }
+
+    /**
+     * 按全局索引窗口加载云端照片
+     */
+    suspend fun adminPhotosWindow(
+        token: String,
+        start: Int,
+        limit: Int
+    ): Result<PhotoWindowResponse> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.adminPhotosWindow(
+                auth = ApiConfig.buildAuthHeader(token),
+                start = start,
+                limit = limit
+            )
+        }
     }
 
     /**

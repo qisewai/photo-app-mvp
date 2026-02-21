@@ -136,6 +136,16 @@ interface PhotoApi {
     ): Response<PhotoListResponse>
 
     /**
+     * 列出照片轻量索引（管理员）
+     */
+    @GET("api/v1/admin/photos-index")
+    suspend fun adminListPhotosIndex(
+        @Header("Authorization") auth: String,
+        @Query("page") page: Int = 1,
+        @Query("page_size") pageSize: Int = 500
+    ): Response<PhotoIndexResponse>
+
+    /**
      * 获取照片时间轴（按天）
      */
     @GET("api/v1/admin/photos-timeline")
@@ -143,6 +153,24 @@ interface PhotoApi {
         @Header("Authorization") auth: String,
         @Query("mode") mode: String = "day"
     ): Response<PhotoTimelineResponse>
+
+    /**
+     * 获取轻量按天索引（管理员）
+     */
+    @GET("api/v1/admin/photos-day-index")
+    suspend fun adminPhotosDayIndex(
+        @Header("Authorization") auth: String
+    ): Response<PhotoDayIndexResponse>
+
+    /**
+     * 按全局索引窗口加载云端照片（管理员）
+     */
+    @GET("api/v1/admin/photos-window")
+    suspend fun adminPhotosWindow(
+        @Header("Authorization") auth: String,
+        @Query("start") start: Int,
+        @Query("limit") limit: Int
+    ): Response<PhotoWindowResponse>
 
     /**
      * 列出相册根目录（仅启用目录）

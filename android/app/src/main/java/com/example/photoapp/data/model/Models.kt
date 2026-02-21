@@ -93,11 +93,22 @@ data class PhotoListResponse(
 )
 
 /**
+ * 照片轻量索引响应（用于滑块全量定位）
+ */
+data class PhotoIndexResponse(
+    val page: Int,
+    @SerializedName("page_size") val pageSize: Int,
+    val total: Int,
+    val items: List<PhotoItem>
+)
+
+/**
  * 时间轴日期桶（按天）
  */
 data class PhotoTimelineDayItem(
     val day: String, // yyyy-MM-dd
-    val count: Int // 当天照片数量
+    val count: Int, // 当天照片数量
+    @SerializedName("start_index") val startIndex: Long? = null // 该日期云端起始全局序号（0=最新）
 )
 
 /**
@@ -108,6 +119,47 @@ data class PhotoTimelineResponse(
     @SerializedName("max_day") val maxDay: String?,
     val days: List<PhotoTimelineDayItem>,
     @SerializedName("total_photos") val totalPhotos: Int
+)
+
+/**
+ * 云端按天索引条目
+ */
+data class PhotoDayIndexItem(
+    val day: String, // yyyy-MM-dd
+    val count: Int, // 当天云端照片数量
+    @SerializedName("start_index") val startIndex: Long? = null // 该日期云端起始全局序号（0=最新）
+)
+
+/**
+ * 云端按天索引响应（轻量，用于滑块时间轴）
+ */
+data class PhotoDayIndexResponse(
+    @SerializedName("min_day") val minDay: String?,
+    @SerializedName("max_day") val maxDay: String?,
+    val days: List<PhotoDayIndexItem>,
+    @SerializedName("total_photos") val totalPhotos: Int
+)
+
+/**
+ * 云端窗口照片条目（按全局索引窗口返回）
+ */
+data class PhotoWindowItem(
+    @SerializedName("global_index") val globalIndex: Long, // 全局序号（0=最新）
+    val id: Long,
+    @SerializedName("file_name") val fileName: String,
+    @SerializedName("file_size") val fileSize: Long,
+    @SerializedName("modified_ts") val modifiedTs: Long,
+    val path: String
+)
+
+/**
+ * 云端窗口照片响应
+ */
+data class PhotoWindowResponse(
+    val start: Int,
+    val limit: Int,
+    val total: Int,
+    val items: List<PhotoWindowItem>
 )
 
 /**
@@ -298,7 +350,29 @@ data class UnifiedPhotoItem(
     val localUri: String?, // 本地 URI（存在则优先本地显示）
     val cloudPath: String?, // 云端 path（用于预览/原图接口）
     val cloudPhotoId: Long?, // 云端照片 ID（调试/追踪）
+    val cloudGlobalIndex: Long?, // 云端全局序号（0=最新，用于滑块精确回推位置）
     val syncStatus: SyncStatus // 同步状态三态
+)
+
+/**
+ * 图库全量索引条目（仅用于滑块定位，不直接用于网格渲染）
+ */
+data class GalleryIndexItem(
+    val matchKey: String, // 与 UnifiedPhotoItem.matchKey 对齐，作为稳定定位键
+    val modifiedTs: Long, // 排序时间戳（秒）
+    val cloudPhotoId: Long?, // 云端照片 ID（可空）
+    val cloudGlobalIndex: Long? // 云端全局序号（0=最新，可用于后端 anchor_index）
+)
+
+/**
+ * 合流后的连续日期槽位（本地+云端）
+ */
+data class UnifiedTimelineDaySlot(
+    val day: String, // yyyy-MM-dd，按“最新->最旧”排列
+    val localCount: Int, // 本地当日数量
+    val cloudCount: Int, // 云端当日数量
+    val totalCount: Int, // 合流总数（可为 0，用于保持日期连续）
+    val cloudStartIndex: Long? // 云端该日首张在全局序列中的索引（0=最新）
 )
 
 /**

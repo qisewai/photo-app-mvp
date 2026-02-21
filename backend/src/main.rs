@@ -89,6 +89,18 @@ struct PhotoListQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PhotoIndexQuery {
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PhotoWindowQuery {
+    start: Option<u32>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct PhotoTimelineQuery {
     mode: Option<String>,
 }
@@ -118,9 +130,18 @@ struct PhotoListResponse {
 }
 
 #[derive(Serialize)]
+struct PhotoIndexResponse {
+    page: u32,
+    page_size: u32,
+    total: usize,
+    items: Vec<PhotoItem>,
+}
+
+#[derive(Serialize)]
 struct PhotoTimelineDayItem {
     day: String,  // 日期（yyyy-MM-dd）
     count: usize, // 当天照片数
+    start_index: Option<usize>, // 该日期在全局序列中的起始索引（0=最新）
 }
 
 #[derive(Serialize)]
@@ -129,6 +150,24 @@ struct PhotoTimelineResponse {
     max_day: Option<String>,         // 最晚日期（yyyy-MM-dd）
     days: Vec<PhotoTimelineDayItem>, // 有照片的日期桶
     total_photos: usize,             // 照片总数
+}
+
+#[derive(Serialize)]
+struct PhotoWindowItem {
+    global_index: usize, // 全局序号（0=最新）
+    id: i64,
+    file_name: String,
+    file_size: i64,
+    modified_ts: i64,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct PhotoWindowResponse {
+    start: usize,
+    limit: usize,
+    total: usize,
+    items: Vec<PhotoWindowItem>,
 }
 
 #[derive(Serialize)]
@@ -568,6 +607,12 @@ async fn main() -> anyhow::Result<()> {
             post(admin_stop_scan_job),
         )
         .route("/api/v1/admin/photos", get(admin_list_photos))
+        .route("/api/v1/admin/photos-index", get(admin_list_photos_index))
+        .route("/api/v1/admin/photos-window", get(admin_list_photos_window))
+        .route(
+            "/api/v1/admin/photos-day-index",
+            get(admin_photos_day_index),
+        )
         .route("/api/v1/admin/photos-timeline", get(admin_photos_timeline))
         .route("/api/v1/admin/photos-map", get(admin_list_map_photos))
         .route("/api/v1/admin/albums/roots", get(admin_list_album_roots))
@@ -1151,6 +1196,26 @@ async fn admin_list_photos(
     Ok(Json(result))
 }
 
+async fn admin_list_photos_index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PhotoIndexQuery>,
+) -> Result<Json<PhotoIndexResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let result = list_photos_index_core(&state, session.user_id, query).await?;
+    Ok(Json(result))
+}
+
+async fn admin_list_photos_window(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<PhotoWindowQuery>,
+) -> Result<Json<PhotoWindowResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let result = list_photos_window_core(&state, session.user_id, query).await?;
+    Ok(Json(result))
+}
+
 async fn admin_photos_timeline(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1165,57 +1230,17 @@ async fn admin_photos_timeline(
         ));
     }
 
-    let db_path = state.db_path.clone();
-    let user_id = session.user_id;
-    let response = tokio::task::spawn_blocking(move || {
-        let conn = open_db(&db_path)?;
-        let mut stmt = conn.prepare(
-            "SELECT strftime('%Y-%m-%d', modified_ts, 'unixepoch', 'localtime') AS day,
-                    COUNT(1) AS photo_count
-             FROM photos
-             WHERE user_id = ?1
-             GROUP BY day
-             ORDER BY day ASC",
-        )?;
+    let response = list_photos_day_index_core(&state, session.user_id).await?;
 
-        let rows = stmt.query_map(params![user_id], |row| {
-            let day: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            Ok(PhotoTimelineDayItem {
-                day,
-                count: count.max(0) as usize,
-            })
-        })?;
+    Ok(Json(response))
+}
 
-        let mut days = Vec::new();
-        let mut total_photos = 0usize;
-        for row in rows {
-            let item = row?;
-            total_photos += item.count;
-            days.push(item);
-        }
-
-        Ok::<PhotoTimelineResponse, anyhow::Error>(PhotoTimelineResponse {
-            min_day: days.first().map(|item| item.day.clone()),
-            max_day: days.last().map(|item| item.day.clone()),
-            days,
-            total_photos,
-        })
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询时间轴任务失败: {e}"),
-        )
-    })?
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("查询时间轴失败: {e}"),
-        )
-    })?;
-
+async fn admin_photos_day_index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<PhotoTimelineResponse>, (StatusCode, String)> {
+    let session = require_login(&headers, &state).await?;
+    let response = list_photos_day_index_core(&state, session.user_id).await?;
     Ok(Json(response))
 }
 
@@ -1716,6 +1741,7 @@ async fn admin_list_roots(
             "SELECT id, root_path, enabled, updated_at
              FROM user_roots
              WHERE user_id = ?1
+               AND enabled = 1
              ORDER BY id ASC",
         )?;
 
@@ -2604,6 +2630,215 @@ async fn list_photos_core(
     })
 }
 
+async fn list_photos_index_core(
+    state: &AppState,
+    user_id: i64,
+    query: PhotoIndexQuery,
+) -> Result<PhotoIndexResponse, (StatusCode, String)> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query.page_size.unwrap_or(500).clamp(1, 1000);
+    let offset = ((page - 1) * page_size) as i64;
+    let db_path = state.db_path.clone();
+
+    let response = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM photos WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, file_size, modified_ts, path
+             FROM photos
+             WHERE user_id = ?1
+             ORDER BY modified_ts DESC, id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+
+        let rows = stmt.query_map(params![user_id, page_size as i64, offset], |row| {
+            Ok(PhotoItem {
+                id: row.get(0)?,
+                file_name: row.get(1)?,
+                file_size: row.get(2)?,
+                modified_ts: row.get(3)?,
+                path: row.get(4)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for item in rows {
+            items.push(item?);
+        }
+
+        Ok::<PhotoIndexResponse, anyhow::Error>(PhotoIndexResponse {
+            page,
+            page_size,
+            total: total.max(0) as usize,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询照片索引任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询照片索引失败: {e}"),
+        )
+    })?;
+
+    Ok(response)
+}
+
+async fn list_photos_window_core(
+    state: &AppState,
+    user_id: i64,
+    query: PhotoWindowQuery,
+) -> Result<PhotoWindowResponse, (StatusCode, String)> {
+    let start = query.start.unwrap_or(0) as i64;
+    let limit = query.limit.unwrap_or(120).clamp(1, 400) as i64;
+    let db_path = state.db_path.clone();
+
+    let response = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM photos WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        let total_usize = total.max(0) as usize;
+        if total_usize == 0 {
+            return Ok::<PhotoWindowResponse, anyhow::Error>(PhotoWindowResponse {
+                start: 0,
+                limit: limit as usize,
+                total: 0,
+                items: Vec::new(),
+            });
+        }
+
+        let safe_start = start.clamp(0, total - 1);
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, file_size, modified_ts, path
+             FROM photos
+             WHERE user_id = ?1
+             ORDER BY modified_ts DESC, id DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+
+        let rows = stmt.query_map(params![user_id, limit, safe_start], |row| {
+            Ok(PhotoItem {
+                id: row.get(0)?,
+                file_name: row.get(1)?,
+                file_size: row.get(2)?,
+                modified_ts: row.get(3)?,
+                path: row.get(4)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for (offset, row) in rows.enumerate() {
+            let item = row?;
+            items.push(PhotoWindowItem {
+                global_index: (safe_start as usize) + offset,
+                id: item.id,
+                file_name: item.file_name,
+                file_size: item.file_size,
+                modified_ts: item.modified_ts,
+                path: item.path,
+            });
+        }
+
+        Ok::<PhotoWindowResponse, anyhow::Error>(PhotoWindowResponse {
+            start: safe_start as usize,
+            limit: limit as usize,
+            total: total_usize,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询窗口任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询窗口失败: {e}"),
+        )
+    })?;
+
+    Ok(response)
+}
+
+async fn list_photos_day_index_core(
+    state: &AppState,
+    user_id: i64,
+) -> Result<PhotoTimelineResponse, (StatusCode, String)> {
+    let db_path = state.db_path.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT strftime('%Y-%m-%d', modified_ts, 'unixepoch', 'localtime') AS day,
+                    COUNT(1) AS photo_count
+             FROM photos
+             WHERE user_id = ?1
+             GROUP BY day
+             ORDER BY day DESC",
+        )?;
+
+        let rows = stmt.query_map(params![user_id], |row| {
+            let day: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((day, count.max(0) as usize))
+        })?;
+
+        let mut days_desc = Vec::new();
+        let mut total_photos = 0usize;
+        let mut next_start_index = 0usize;
+        for row in rows {
+            let (day, count) = row?;
+            total_photos += count;
+            days_desc.push(PhotoTimelineDayItem {
+                day,
+                count,
+                start_index: Some(next_start_index),
+            });
+            next_start_index += count;
+        }
+        // 兼容旧行为：按日期升序返回（最早 -> 最晚）。
+        let days = days_desc.into_iter().rev().collect::<Vec<_>>();
+
+        Ok::<PhotoTimelineResponse, anyhow::Error>(PhotoTimelineResponse {
+            min_day: days.first().map(|item| item.day.clone()),
+            max_day: days.last().map(|item| item.day.clone()),
+            days,
+            total_photos,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询按天索引任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询按天索引失败: {e}"),
+        )
+    })?;
+
+    Ok(response)
+}
+
 fn is_valid_day_literal(input: &str) -> bool {
     if input.len() != 10 {
         return false;
@@ -2842,7 +3077,12 @@ fn generate_vips_preview(
         std::fs::create_dir_all(parent)?;
     }
     if cache_file.exists() {
-        return Ok(std::fs::read(cache_file)?);
+        let cached = std::fs::read(&cache_file)?;
+        if is_valid_preview_bytes(&cached) {
+            return Ok(cached);
+        }
+        // 命中坏缓存：删除后重建，避免客户端持续拿到不可解码数据。
+        let _ = std::fs::remove_file(&cache_file);
     }
 
     if !command_exists("vipsthumbnail") {
@@ -2851,28 +3091,75 @@ fn generate_vips_preview(
         ));
     }
 
-    if run_vips_convert(source_file, &cache_file, max_edge) {
-        return Ok(std::fs::read(cache_file)?);
-    }
-
-    Err(anyhow!("vipsthumbnail 执行失败，无法生成预览图"))
+    run_vips_convert(source_file, &cache_file, max_edge)
 }
 
-fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> bool {
+fn run_vips_convert(source_file: &Path, output_file: &Path, max_edge: u32) -> anyhow::Result<Vec<u8>> {
     if let Some(parent) = output_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_file(output_file);
-    let output = format!("{}[Q=88]", output_file.to_string_lossy());
-    Command::new("vipsthumbnail")
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(
+        "{}.tmp-{}-{unique}.jpg",
+        output_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("preview"),
+        std::process::id()
+    );
+    let tmp_file = output_file.with_file_name(tmp_name);
+    let output = format!("{}[Q=88]", tmp_file.to_string_lossy());
+    let status = Command::new("vipsthumbnail")
         .arg(source_file)
         .arg("--size")
         .arg(format!("{max_edge}x{max_edge}"))
         .arg("-o")
         .arg(output)
         .status()
-        .map(|s| s.success() && output_file.exists())
-        .unwrap_or(false)
+        .with_context(|| "调用 vipsthumbnail 失败")?;
+
+    if !status.success() || !tmp_file.exists() {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(anyhow!("vipsthumbnail 执行失败，无法生成预览图"));
+    }
+
+    let generated = std::fs::read(&tmp_file)?;
+    if !is_valid_preview_bytes(&generated) {
+        let _ = std::fs::remove_file(&tmp_file);
+        return Err(anyhow!("vipsthumbnail 输出无效或不完整"));
+    }
+
+    // 若其他并发请求已写入有效缓存，直接复用，避免相互覆盖。
+    if output_file.exists() {
+        if let Ok(existing) = std::fs::read(output_file) {
+            if is_valid_preview_bytes(&existing) {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Ok(existing);
+            }
+        }
+    }
+
+    // 原子替换：避免读取到“写入中的半文件”。
+    let _ = std::fs::remove_file(output_file);
+    std::fs::rename(&tmp_file, output_file).or_else(|_| {
+        std::fs::write(output_file, &generated)?;
+        let _ = std::fs::remove_file(&tmp_file);
+        Ok::<(), std::io::Error>(())
+    })?;
+
+    Ok(generated)
+}
+
+fn is_valid_preview_bytes(bytes: &[u8]) -> bool {
+    // 最小 JPEG 结构校验：SOI + EOI，过滤截断/坏缓存。
+    if bytes.len() < 4 {
+        return false;
+    }
+    bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[bytes.len() - 2] == 0xFF && bytes[bytes.len() - 1] == 0xD9
 }
 
 fn available_preview_tools() -> Vec<String> {
@@ -3394,10 +3681,10 @@ fn ingest_uploaded_photo(
 
 fn open_db(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(db_path)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    // 扫描期间会有长事务，适当拉长等待时间，减少瞬时写锁冲突导致的失败。
+    conn.busy_timeout(Duration::from_secs(30))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;",
     )?;
     Ok(conn)
@@ -3411,6 +3698,8 @@ fn init_db(db_path: &Path) -> anyhow::Result<()> {
     }
 
     let conn = open_db(db_path)?;
+    // WAL 只需初始化设置一次。若每次新建连接都切换 journal_mode，容易在并发访问时触发锁竞争。
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
 
     if table_exists(&conn, "photos")? && !column_exists(&conn, "photos", "user_id")? {
         let legacy_name = format!("photos_legacy_{}", now_ts());
