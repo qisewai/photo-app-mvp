@@ -132,8 +132,23 @@ interface PhotoApi {
         @Query("page_size") pageSize: Int = 30,
         @Query("anchor_day") anchorDay: String? = null,
         @Query("anchor_index") anchorIndex: Long? = null,
-        @Query("anchor_mode") anchorMode: String? = null
+        @Query("anchor_mode") anchorMode: String? = null,
+        @Query("tag") tags: List<String>? = null,
+        @Query("tag_match") tagMatch: String? = null,
+        @Query("tag_source") tagSource: String? = null
     ): Response<PhotoListResponse>
+
+    /**
+     * 列出标签
+     */
+    @GET("api/v1/admin/tags")
+    suspend fun adminListTags(
+        @Header("Authorization") auth: String,
+        @Query("q") q: String? = null,
+        @Query("source") source: String? = null,
+        @Query("limit") limit: Int = 50,
+        @Query("offset") offset: Int = 0
+    ): Response<List<TagItem>>
 
     /**
      * 列出照片轻量索引（管理员）

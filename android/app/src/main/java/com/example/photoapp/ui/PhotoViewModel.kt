@@ -53,6 +53,15 @@ enum class MediaFilter(val label: String) {
 }
 
 /**
+ * 标签来源筛选
+ */
+enum class TagSourceFilter(val label: String, val apiValue: String?) {
+    ALL("全部", null),
+    MANUAL("手动", "manual"),
+    LOCATION("地名", "location")
+}
+
+/**
  * 照片 UI 状态
  */
 data class PhotoUiState(
@@ -82,6 +91,13 @@ data class PhotoUiState(
     val pendingSeekCloudPhotoId: Long? = null, // 待定位的云端照片 ID（用于跳转后精确滚到目标图）
     val groupMode: GroupMode = GroupMode.DAY,
     val mediaFilter: MediaFilter = MediaFilter.ALL,
+    val searchKeyword: String = "",
+    val searchSelectedTags: List<String> = emptyList(),
+    val searchTagSuggestions: List<TagItem> = emptyList(),
+    val searchTagSourceFilter: TagSourceFilter = TagSourceFilter.ALL,
+    val searchLoading: Boolean = false,
+    val searchResults: List<UnifiedPhotoItem> = emptyList(),
+    val searchMessage: String = "",
     // 相册（按文件夹）浏览状态
     val albumLoading: Boolean = false,
     val albumLoadingMore: Boolean = false,
@@ -171,6 +187,10 @@ class PhotoViewModel(
     private var backupProgressJob: Job? = null
     // 扫描状态轮询任务：用于设置页实时显示目录与当前任务。
     private var scanProgressJob: Job? = null
+    // 搜索标签建议任务：用于输入防抖请求。
+    private var searchSuggestionJob: Job? = null
+    // 搜索结果任务：用于切换条件时取消旧请求。
+    private var searchQueryJob: Job? = null
 
     companion object {
         // 单次窗口请求上限：控制中低端机回包处理峰值，避免一次回包过大导致掉帧。
@@ -228,6 +248,182 @@ class PhotoViewModel(
 
     fun changeMediaFilter(filter: MediaFilter) {
         uiState = uiState.copy(mediaFilter = filter)
+    }
+
+    fun updateSearchKeyword(keyword: String) {
+        uiState = uiState.copy(searchKeyword = keyword)
+        loadSearchTagSuggestionsDebounced()
+    }
+
+    fun addSearchTag(rawTag: String) {
+        val normalized = normalizeSearchTag(rawTag) ?: return
+        val nextTags = (uiState.searchSelectedTags + normalized).distinct()
+        uiState = uiState.copy(
+            searchSelectedTags = nextTags,
+            searchKeyword = "",
+            searchTagSuggestions = emptyList(),
+            searchMessage = ""
+        )
+        executeTagSearch()
+    }
+
+    fun removeSearchTag(rawTag: String) {
+        val normalized = normalizeSearchTag(rawTag) ?: return
+        val nextTags = uiState.searchSelectedTags.filterNot { it == normalized }
+        uiState = uiState.copy(
+            searchSelectedTags = nextTags,
+            searchMessage = ""
+        )
+        if (nextTags.isEmpty()) {
+            searchQueryJob?.cancel()
+            uiState = uiState.copy(
+                searchLoading = false,
+                searchResults = emptyList(),
+                searchMessage = "请输入标签开始搜索"
+            )
+        } else {
+            executeTagSearch()
+        }
+    }
+
+    fun clearSearchTags() {
+        searchQueryJob?.cancel()
+        uiState = uiState.copy(
+            searchKeyword = "",
+            searchSelectedTags = emptyList(),
+            searchTagSuggestions = emptyList(),
+            searchLoading = false,
+            searchResults = emptyList(),
+            searchMessage = "请输入标签开始搜索"
+        )
+    }
+
+    fun changeSearchTagSourceFilter(filter: TagSourceFilter) {
+        if (uiState.searchTagSourceFilter == filter) return
+        uiState = uiState.copy(searchTagSourceFilter = filter)
+        if (uiState.searchKeyword.isNotBlank()) {
+            loadSearchTagSuggestionsDebounced()
+        } else {
+            uiState = uiState.copy(searchTagSuggestions = emptyList())
+        }
+        if (uiState.searchSelectedTags.isNotEmpty()) {
+            executeTagSearch()
+        }
+    }
+
+    private fun loadSearchTagSuggestionsDebounced() {
+        val keyword = uiState.searchKeyword.trim()
+        searchSuggestionJob?.cancel()
+        if (keyword.isBlank()) {
+            uiState = uiState.copy(searchTagSuggestions = emptyList())
+            return
+        }
+        val token = uiState.authToken ?: return
+        val source = uiState.searchTagSourceFilter.apiValue
+        searchSuggestionJob = viewModelScope.launch {
+            delay(300)
+            when (
+                val result = repository.adminListTags(
+                    token = token,
+                    q = keyword,
+                    source = source,
+                    limit = 30,
+                    offset = 0
+                )
+            ) {
+                is Result.Success -> {
+                    uiState = uiState.copy(searchTagSuggestions = result.data)
+                }
+
+                is Result.Error -> {
+                    if (result.exception is ApiException.Unauthorized) {
+                        clearAuthState("登录状态已失效，请重新登录")
+                        return@launch
+                    }
+                    uiState = uiState.copy(searchTagSuggestions = emptyList())
+                }
+            }
+        }
+    }
+
+    fun executeTagSearch() {
+        val selectedTags = uiState.searchSelectedTags
+        if (selectedTags.isEmpty()) {
+            uiState = uiState.copy(
+                searchLoading = false,
+                searchResults = emptyList(),
+                searchMessage = "请输入标签开始搜索"
+            )
+            return
+        }
+
+        val token = requireAuthToken() ?: return
+        val source = uiState.searchTagSourceFilter.apiValue
+        searchQueryJob?.cancel()
+        searchQueryJob = viewModelScope.launch {
+            uiState = uiState.copy(
+                searchLoading = true,
+                searchMessage = "",
+                searchResults = emptyList()
+            )
+            val resultPhotos = mutableListOf<UnifiedPhotoItem>()
+            val pageSize = 120
+            var page = 1
+            var hasMore = true
+            while (isActive && hasMore && page <= 20) {
+                when (
+                    val result = repository.adminListPhotos(
+                        token = token,
+                        page = page,
+                        pageSize = pageSize,
+                        tags = selectedTags,
+                        tagMatch = "all",
+                        tagSource = source
+                    )
+                ) {
+                    is Result.Success -> {
+                        val items = result.data.items
+                        resultPhotos.addAll(items.map { photo ->
+                            mapCloudPhotoToUnified(photo, "search-cloud")
+                        })
+                        hasMore = items.size >= pageSize
+                        page += 1
+                    }
+
+                    is Result.Error -> {
+                        if (result.exception is ApiException.Unauthorized) {
+                            clearAuthState("登录状态已失效，请重新登录")
+                            return@launch
+                        }
+                        uiState = uiState.copy(
+                            searchLoading = false,
+                            searchResults = emptyList(),
+                            searchMessage = "搜索失败: ${result.exception.message}"
+                        )
+                        return@launch
+                    }
+                }
+            }
+
+            val deduped = resultPhotos
+                .associateBy { it.cloudPhotoId ?: it.uid.hashCode().toLong() }
+                .values
+                .sortedWith(
+                    compareByDescending<UnifiedPhotoItem> { it.modifiedTs }
+                        .thenBy { it.uid }
+                )
+            uiState = uiState.copy(
+                searchLoading = false,
+                searchResults = deduped,
+                searchMessage = if (deduped.isEmpty()) "当前标签下没有匹配结果" else ""
+            )
+        }
+    }
+
+    private fun normalizeSearchTag(rawTag: String): String? {
+        val trimmed = rawTag.trim()
+        if (trimmed.isEmpty()) return null
+        return trimmed
     }
 
     fun refresh() {
@@ -2038,8 +2234,12 @@ class PhotoViewModel(
     }
 
     private fun mapAlbumPhotoToUnified(photo: PhotoItem): UnifiedPhotoItem {
+        return mapCloudPhotoToUnified(photo, "album-cloud")
+    }
+
+    private fun mapCloudPhotoToUnified(photo: PhotoItem, uidPrefix: String): UnifiedPhotoItem {
         return UnifiedPhotoItem(
-            uid = "album-cloud-${photo.id}",
+            uid = "$uidPrefix-${photo.id}",
             matchKey = buildMatchKey(photo.mediaType, photo.fileName, photo.fileSize, photo.modifiedTs),
             fileName = photo.fileName,
             fileSize = photo.fileSize,
@@ -2047,7 +2247,7 @@ class PhotoViewModel(
             localUri = null,
             cloudPath = photo.path,
             cloudPhotoId = photo.id,
-            cloudGlobalIndex = null,
+            cloudGlobalIndex = cloudGlobalIndexById[photo.id],
             mediaType = photo.mediaType,
             durationMs = photo.durationMs,
             width = photo.width,
@@ -2483,6 +2683,8 @@ class PhotoViewModel(
         authDataStore.clearAuth()
         BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
         stopScanProgressMonitor()
+        searchSuggestionJob?.cancel()
+        searchQueryJob?.cancel()
         galleryRebuildJob?.cancel()
         pendingCloudTotalHint = 0
         cloudPhotoCache.clear()
@@ -2517,6 +2719,13 @@ class PhotoViewModel(
             timelineSeeking = false,
             timelineSeekTargetDay = null,
             pendingSeekCloudPhotoId = null,
+            searchKeyword = "",
+            searchSelectedTags = emptyList(),
+            searchTagSuggestions = emptyList(),
+            searchTagSourceFilter = TagSourceFilter.ALL,
+            searchLoading = false,
+            searchResults = emptyList(),
+            searchMessage = "",
             albumRoots = emptyList(),
             selectedAlbumRootId = null,
             albumCurrentFolder = "",

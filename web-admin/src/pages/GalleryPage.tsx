@@ -1,4 +1,4 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Card, Select, Skeleton, Badge, Tooltip, Button } from "antd";
 import {
   PictureOutlined,
@@ -10,7 +10,7 @@ import {
 } from "@ant-design/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { fetchAdminPhotos } from "../api/photoApi";
+import { fetchAdminPhotos, fetchAdminTags, updateAdminPhotoManualTags } from "../api/photoApi";
 import { PhotoViewer } from "../components/PhotoViewer";
 import { PhotoWall } from "../components/PhotoWall";
 import { useAdminOutletContext } from "../layouts/adminContext";
@@ -19,6 +19,8 @@ import type { PhotoGroupMode } from "../types";
 const PAGE_SIZE = 80;
 const GROUP_MODE_KEY = "photo_group_mode";
 const CATEGORY_FILTER_KEY = "media_category_filter";
+const TAG_FILTER_KEY = "media_tag_filter";
+const TAG_MATCH_KEY = "media_tag_match";
 
 interface ViewerState {
   open: boolean;
@@ -54,16 +56,42 @@ function formatNumber(num: number): string {
   return String(num);
 }
 
+function readInitialTagFilter(): string[] {
+  const saved = localStorage.getItem(TAG_FILTER_KEY);
+  if (!saved) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(saved);
+    if (Array.isArray(parsed)) {
+      return parsed.map((item) => String(item)).filter((item) => item.trim().length > 0);
+    }
+  } catch {
+    return [];
+  }
+  return [];
+}
+
+function readInitialTagMatch(): "all" | "any" {
+  const saved = localStorage.getItem(TAG_MATCH_KEY);
+  if (saved === "any") {
+    return "any";
+  }
+  return "all";
+}
+
 export function GalleryPage() {
   const { token, handleApiError } = useAdminOutletContext();
 
   const [groupMode, setGroupMode] = useState<PhotoGroupMode>(readInitialGroupMode);
   const [categoryFilter, setCategoryFilter] = useState<MediaCategoryFilter>(readInitialCategoryFilter);
+  const [tagFilter, setTagFilter] = useState<string[]>(readInitialTagFilter);
+  const [tagMatch, setTagMatch] = useState<"all" | "any">(readInitialTagMatch);
   const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [viewer, setViewer] = useState<ViewerState>({ open: false, index: 0 });
 
   const photosQuery = useInfiniteQuery({
-    queryKey: ["adminPhotos", token, categoryFilter],
+    queryKey: ["adminPhotos", token, categoryFilter, tagFilter, tagMatch],
     enabled: Boolean(token),
     initialPageParam: 1,
     queryFn: ({ pageParam }) =>
@@ -71,7 +99,11 @@ export function GalleryPage() {
         token,
         Number(pageParam),
         PAGE_SIZE,
-        categoryFilter === "all" ? undefined : categoryFilter
+        categoryFilter === "all" ? undefined : categoryFilter,
+        {
+          tags: tagFilter,
+          tagMatch,
+        }
       ),
     getNextPageParam: (lastPage, allPages) => {
       if (lastPage.items.length < PAGE_SIZE) {
@@ -82,12 +114,26 @@ export function GalleryPage() {
     retry: 1,
   });
 
+  const tagOptionsQuery = useQuery({
+    queryKey: ["adminTags", token],
+    enabled: Boolean(token),
+    queryFn: () => fetchAdminTags(token, { limit: 200 }),
+    retry: 1,
+  });
+
   useEffect(() => {
     if (!photosQuery.error) {
       return;
     }
     handleApiError(photosQuery.error, "加载图库失败");
   }, [handleApiError, photosQuery.error]);
+
+  useEffect(() => {
+    if (!tagOptionsQuery.error) {
+      return;
+    }
+    handleApiError(tagOptionsQuery.error, "加载标签失败");
+  }, [handleApiError, tagOptionsQuery.error]);
 
   const photos = useMemo(() => {
     if (!photosQuery.data) {
@@ -119,6 +165,13 @@ export function GalleryPage() {
     }
     return photos.every((item) => (item.media_type ?? "").toLowerCase() === categoryFilter);
   }, [categoryFilter, photos]);
+
+  const tagOptions = useMemo(() => {
+    return (tagOptionsQuery.data ?? []).map((item) => ({
+      label: item.source === "location" ? `${item.name} (地名)` : item.name,
+      value: item.name,
+    }));
+  }, [tagOptionsQuery.data]);
 
   useEffect(() => {
     if (categoryFilter === "all") {
@@ -179,6 +232,15 @@ export function GalleryPage() {
     setViewer({ open: true, index });
   }, []);
 
+  const handleSaveManualTags = useCallback(
+    async (photoId: number, tags: string[]) => {
+      await updateAdminPhotoManualTags(token, photoId, tags);
+      await photosQuery.refetch();
+      void tagOptionsQuery.refetch();
+    },
+    [photosQuery, tagOptionsQuery, token]
+  );
+
   const currentPhoto = filteredPhotos[viewer.index];
 
   const renderEmpty = () => (
@@ -192,6 +254,8 @@ export function GalleryPage() {
       <div className="gallery-empty-desc">
         {photosQuery.isLoading
           ? "请稍候，正在从服务器获取照片数据"
+          : tagFilter.length > 0
+          ? `当前标签筛选（${tagMatch === "all" ? "全部匹配" : "任一匹配"}）下没有结果`
           : categoryFilter === "all"
           ? "请先执行一次目录扫描以索引照片"
           : `当前筛选条件下没有${categoryFilter === "video" ? "视频" : "图片"}文件`}
@@ -237,6 +301,33 @@ export function GalleryPage() {
                 setCategoryFilter(next);
                 localStorage.setItem(CATEGORY_FILTER_KEY, next);
                 setViewer((prev) => ({ ...prev, index: 0 }));
+              }}
+            />
+            <span className="label">标签</span>
+            <Select
+              mode="tags"
+              value={tagFilter}
+              options={tagOptions}
+              placeholder="按标签筛选"
+              style={{ minWidth: 220 }}
+              onChange={(values) => {
+                const next = values.map((item) => String(item)).filter((item) => item.trim().length > 0);
+                setTagFilter(next);
+                localStorage.setItem(TAG_FILTER_KEY, JSON.stringify(next));
+                setViewer((prev) => ({ ...prev, index: 0 }));
+              }}
+            />
+            <Select
+              value={tagMatch}
+              style={{ width: 108 }}
+              options={[
+                { label: "全部匹配", value: "all" },
+                { label: "任一匹配", value: "any" },
+              ]}
+              onChange={(value) => {
+                const next = value as "all" | "any";
+                setTagMatch(next);
+                localStorage.setItem(TAG_MATCH_KEY, next);
               }}
             />
           </div>
@@ -303,6 +394,17 @@ export function GalleryPage() {
         onChangeIndex={(next) => {
           const clamped = Math.max(0, Math.min(filteredPhotos.length - 1, next));
           setViewer((prev) => ({ ...prev, index: clamped }));
+        }}
+        tagSuggestions={(tagOptionsQuery.data ?? [])
+          .filter((item) => item.source === "manual")
+          .map((item) => item.name)}
+        onUpdateManualTags={async (photoId, tags) => {
+          try {
+            await handleSaveManualTags(photoId, tags);
+          } catch (error) {
+            handleApiError(error, "保存手动标签失败");
+            throw error;
+          }
         }}
       />
 

@@ -33,16 +33,20 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   addAdminRoot,
   adminScan,
+  fetchAdminCurrentLocationJob,
   fetchAdminRoots,
   fetchAdminScanJobs,
   fetchAdminScanSettings,
   fetchHeicTools,
   removeAdminRoot,
+  startAdminLocationBackfill,
+  stopAdminCurrentLocationJob,
   stopAdminScanJob,
   updateAdminScanSettings,
 } from "../api/photoApi";
+import { ApiError } from "../api/client";
 import { useAdminOutletContext } from "../layouts/adminContext";
-import type { ScanJobItem } from "../types";
+import type { GeoTagJobItem, ScanJobItem } from "../types";
 
 dayjs.extend(relativeTime);
 
@@ -149,6 +153,8 @@ export function SettingsPage() {
   const [savingScanSettings, setSavingScanSettings] = useState(false);
   const [startingScan, setStartingScan] = useState(false);
   const [stoppingJobId, setStoppingJobId] = useState<string | null>(null);
+  const [startingGeoJob, setStartingGeoJob] = useState(false);
+  const [stoppingGeoJob, setStoppingGeoJob] = useState(false);
 
   const rootsQuery = useQuery({
     queryKey: ["adminRoots", token, refreshNonce],
@@ -175,6 +181,13 @@ export function SettingsPage() {
     refetchInterval: 1200,
   });
 
+  const locationJobQuery = useQuery({
+    queryKey: ["locationTagJob", token],
+    queryFn: () => fetchAdminCurrentLocationJob(token),
+    retry: false,
+    refetchInterval: 1500,
+  });
+
   useEffect(() => {
     const errors = [rootsQuery.error, scanSettingQuery.error, heicQuery.error].filter(Boolean);
     if (errors.length === 0) {
@@ -189,6 +202,16 @@ export function SettingsPage() {
     }
     handleApiError(scanJobsQuery.error, "加载扫描任务失败");
   }, [handleApiError, scanJobsQuery.error]);
+
+  useEffect(() => {
+    if (!locationJobQuery.error) {
+      return;
+    }
+    if (locationJobQuery.error instanceof ApiError && locationJobQuery.error.status === 404) {
+      return;
+    }
+    handleApiError(locationJobQuery.error, "加载地名标签任务失败");
+  }, [handleApiError, locationJobQuery.error]);
 
   useEffect(() => {
     if (!scanSettingQuery.data) {
@@ -215,6 +238,13 @@ export function SettingsPage() {
   const activeScanJob = useMemo(() => {
     return (scanJobsQuery.data ?? []).find((job) => job.status === "queued" || job.status === "running");
   }, [scanJobsQuery.data]);
+
+  const activeLocationJob = useMemo<GeoTagJobItem | null>(() => {
+    if (locationJobQuery.error instanceof ApiError && locationJobQuery.error.status === 404) {
+      return null;
+    }
+    return locationJobQuery.data ?? null;
+  }, [locationJobQuery.data, locationJobQuery.error]);
 
   const handleAddRoot = useCallback(async () => {
     const path = newRootPath.trim();
@@ -295,6 +325,30 @@ export function SettingsPage() {
     },
     [apiMessage, handleApiError, scanJobsQuery, token]
   );
+
+  const handleStartLocationJob = useCallback(async () => {
+    try {
+      setStartingGeoJob(true);
+      await startAdminLocationBackfill(token);
+      void locationJobQuery.refetch();
+    } catch (error) {
+      handleApiError(error, "启动地名标签任务失败");
+    } finally {
+      setStartingGeoJob(false);
+    }
+  }, [handleApiError, locationJobQuery, token]);
+
+  const handleStopLocationJob = useCallback(async () => {
+    try {
+      setStoppingGeoJob(true);
+      await stopAdminCurrentLocationJob(token);
+      void locationJobQuery.refetch();
+    } catch (error) {
+      handleApiError(error, "停止地名标签任务失败");
+    } finally {
+      setStoppingGeoJob(false);
+    }
+  }, [handleApiError, locationJobQuery, token]);
 
   return (
     <div className="admin-page-grid">
@@ -551,6 +605,73 @@ export function SettingsPage() {
             );
           }}
         />
+      </Card>
+
+      {/* Location Tag Jobs */}
+      <Card
+        className="page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ToolOutlined style={{ color: "var(--primary)" }} />
+            <span>地名标签回填</span>
+          </div>
+        }
+        extra={
+          activeLocationJob ? (
+            <Button
+              danger
+              icon={<StopOutlined />}
+              loading={stoppingGeoJob}
+              onClick={() => void handleStopLocationJob()}
+            >
+              停止任务
+            </Button>
+          ) : (
+            <Button
+              type="primary"
+              icon={<PlayCircleOutlined />}
+              loading={startingGeoJob}
+              onClick={() => void handleStartLocationJob()}
+            >
+              启动回填
+            </Button>
+          )
+        }
+      >
+        {activeLocationJob ? (
+          <div
+            style={{
+              padding: 16,
+              borderRadius: 12,
+              background: "rgba(248, 250, 252, 0.8)",
+              border: "1px solid rgba(15, 23, 42, 0.08)",
+            }}
+          >
+            <div style={{ marginBottom: 10, fontWeight: 500 }}>
+              状态: {activeLocationJob.status === "running" ? "执行中" : "排队中"}
+            </div>
+            <div style={{ fontSize: 13, color: "var(--text-sub)" }}>
+              已处理 {activeLocationJob.processed} / {activeLocationJob.total} · 成功 {activeLocationJob.success} · 失败{" "}
+              {activeLocationJob.failed}
+            </div>
+            <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-sub)" }}>
+              当前照片 ID: {activeLocationJob.current_photo_id ?? "-"}
+            </div>
+          </div>
+        ) : (
+          <div
+            style={{
+              padding: 16,
+              borderRadius: 12,
+              background: "rgba(248, 250, 252, 0.8)",
+              color: "var(--text-sub)",
+              textAlign: "center",
+            }}
+          >
+            当前没有运行中的地名标签任务
+          </div>
+        )}
       </Card>
 
       {/* Auto Scan Settings */}

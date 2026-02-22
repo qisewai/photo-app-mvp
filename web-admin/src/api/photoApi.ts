@@ -3,6 +3,7 @@ import type {
   AdminLoginRequest,
   AdminLoginResponse,
   GeoPhotoResponse,
+  GeoTagJobItem,
   AdminMeResponse,
   HeicToolStatusResponse,
   PhotoListResponse,
@@ -11,6 +12,7 @@ import type {
   ScanSettingResponse,
   ScanSettingUpdateRequest,
   SystemInfoResponse,
+  TagItem,
   UserCreateRequest,
   UserItem,
 } from "../types";
@@ -60,7 +62,12 @@ export function fetchAdminPhotos(
   token: string,
   page: number,
   pageSize: number,
-  mediaType?: "image" | "video"
+  mediaType?: "image" | "video",
+  tagOptions?: {
+    tags?: string[];
+    tagMatch?: "all" | "any";
+    tagSource?: "manual" | "location";
+  }
 ) {
   const params = new URLSearchParams({
     page: String(page),
@@ -69,7 +76,82 @@ export function fetchAdminPhotos(
   if (mediaType) {
     params.set("media_type", mediaType);
   }
+  for (const tag of tagOptions?.tags ?? []) {
+    const trimmed = tag.trim();
+    if (trimmed) {
+      params.append("tag", trimmed);
+    }
+  }
+  if (tagOptions?.tagMatch) {
+    params.set("tag_match", tagOptions.tagMatch);
+  }
+  if (tagOptions?.tagSource) {
+    params.set("tag_source", tagOptions.tagSource);
+  }
   return requestJson<PhotoListResponse>(`/api/v1/admin/media?${params.toString()}`, {
+    token,
+  });
+}
+
+export function fetchAdminTags(
+  token: string,
+  options?: {
+    q?: string;
+    source?: "manual" | "location";
+    limit?: number;
+    offset?: number;
+  }
+) {
+  const params = new URLSearchParams();
+  if (options?.q?.trim()) {
+    params.set("q", options.q.trim());
+  }
+  if (options?.source) {
+    params.set("source", options.source);
+  }
+  if (typeof options?.limit === "number") {
+    params.set("limit", String(options.limit));
+  }
+  if (typeof options?.offset === "number") {
+    params.set("offset", String(options.offset));
+  }
+  const query = params.toString();
+  return requestJson<TagItem[]>(`/api/v1/admin/tags${query ? `?${query}` : ""}`, { token });
+}
+
+export function fetchAdminPhotoTags(token: string, photoId: number) {
+  return requestJson<TagItem[]>(`/api/v1/admin/media/${photoId}/tags`, { token });
+}
+
+export function updateAdminPhotoManualTags(token: string, photoId: number, tags: string[]) {
+  return requestJson<TagItem[]>(`/api/v1/admin/media/${photoId}/tags/manual`, {
+    method: "PUT",
+    token,
+    body: JSON.stringify({ tags }),
+  });
+}
+
+export function deleteAdminPhotoManualTag(token: string, photoId: number, tagId: number) {
+  return requestJson<TagItem[]>(`/api/v1/admin/media/${photoId}/tags/manual/${tagId}`, {
+    method: "DELETE",
+    token,
+  });
+}
+
+export function startAdminLocationBackfill(token: string) {
+  return requestJson<GeoTagJobItem>("/api/v1/admin/tags/location/backfill", {
+    method: "POST",
+    token,
+  });
+}
+
+export function fetchAdminCurrentLocationJob(token: string) {
+  return requestJson<GeoTagJobItem>("/api/v1/admin/tags/location/job/current", { token });
+}
+
+export function stopAdminCurrentLocationJob(token: string) {
+  return requestJson<GeoTagJobItem>("/api/v1/admin/tags/location/job/stop", {
+    method: "POST",
     token,
   });
 }

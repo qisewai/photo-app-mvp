@@ -71,6 +71,8 @@ function toPhotoItem(item: GeoPhotoItem): PhotoItem {
     duration_ms: item.duration_ms,
     width: item.width,
     height: item.height,
+    tags: item.tags ?? [],
+    location_label: item.location_label ?? null,
   };
 }
 

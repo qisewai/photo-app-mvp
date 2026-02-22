@@ -163,7 +163,10 @@ class PhotoRepository {
         pageSize: Int = 30,
         anchorDay: String? = null,
         anchorIndex: Long? = null,
-        anchorMode: String? = null
+        anchorMode: String? = null,
+        tags: List<String>? = null,
+        tagMatch: String? = null,
+        tagSource: String? = null
     ): Result<PhotoListResponse> = withContext(Dispatchers.IO) {
         safeApiCall {
             api.adminListPhotos(
@@ -172,7 +175,31 @@ class PhotoRepository {
                 pageSize = pageSize,
                 anchorDay = anchorDay,
                 anchorIndex = anchorIndex,
-                anchorMode = anchorMode
+                anchorMode = anchorMode,
+                tags = tags,
+                tagMatch = tagMatch,
+                tagSource = tagSource
+            )
+        }
+    }
+
+    /**
+     * 列出标签（管理员）
+     */
+    suspend fun adminListTags(
+        token: String,
+        q: String? = null,
+        source: String? = null,
+        limit: Int = 50,
+        offset: Int = 0
+    ): Result<List<TagItem>> = withContext(Dispatchers.IO) {
+        safeApiCall {
+            api.adminListTags(
+                auth = ApiConfig.buildAuthHeader(token),
+                q = q,
+                source = source,
+                limit = limit,
+                offset = offset
             )
         }
     }

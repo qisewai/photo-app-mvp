@@ -1,4 +1,4 @@
-import { Button, Modal, Space, Tag, Tooltip } from "antd";
+import { Button, Modal, Select, Space, Tag, Tooltip } from "antd";
 import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
@@ -23,6 +23,8 @@ interface PhotoViewerProps {
   buildRawUrl: (path: string) => string;
   onClose: () => void;
   onChangeIndex: (index: number) => void;
+  tagSuggestions?: string[];
+  onUpdateManualTags?: (photoId: number, tags: string[]) => Promise<void>;
 }
 
 function clampZoom(nextZoom: number): number {
@@ -56,10 +58,14 @@ export function PhotoViewer({
   buildRawUrl,
   onClose,
   onChangeIndex,
+  tagSuggestions = [],
+  onUpdateManualTags,
 }: PhotoViewerProps) {
   const [zoom, setZoom] = useState(1);
   const [useRaw, setUseRaw] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
+  const [editingTags, setEditingTags] = useState<string[]>([]);
+  const [savingTags, setSavingTags] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
 
@@ -85,6 +91,17 @@ export function PhotoViewer({
     setUseRaw(false);
     setShowInfo(false);
   }, [index, open]);
+
+  useEffect(() => {
+    if (!photo) {
+      setEditingTags([]);
+      return;
+    }
+    const manualTags = (photo.tags ?? [])
+      .filter((item) => item.source === "manual")
+      .map((item) => item.name);
+    setEditingTags(Array.from(new Set(manualTags)));
+  }, [open, photo]);
 
   useEffect(() => {
     if (open) {
@@ -149,6 +166,19 @@ export function PhotoViewer({
 
   const canPrev = index > 0;
   const canNext = index < photos.length - 1;
+  const locationTags = (photo.tags ?? []).filter((item) => item.source === "location");
+
+  const handleSaveTags = async () => {
+    if (!onUpdateManualTags || !photo) {
+      return;
+    }
+    try {
+      setSavingTags(true);
+      await onUpdateManualTags(photo.id, editingTags);
+    } finally {
+      setSavingTags(false);
+    }
+  };
 
   const infoPanel = showInfo && (
     <div
@@ -317,6 +347,52 @@ export function PhotoViewer({
             下载原文件
           </Button>
         </Space>
+      </div>
+
+      <div
+        style={{
+          padding: "10px 20px",
+          borderBottom: "1px solid rgba(15, 23, 42, 0.08)",
+          background: "rgba(248, 250, 252, 0.5)",
+          display: "flex",
+          alignItems: "center",
+          gap: 12,
+          flexWrap: "wrap",
+        }}
+      >
+        <span style={{ color: "var(--text-sub)", fontSize: 13 }}>地名标签</span>
+        {locationTags.length > 0 ? (
+          <Space size={4} wrap>
+            {locationTags.map((item) => (
+              <Tag key={`loc-${item.id}`} color="green" style={{ marginInlineEnd: 0 }}>
+                {item.name}
+              </Tag>
+            ))}
+          </Space>
+        ) : (
+          <span style={{ color: "var(--text-sub)", fontSize: 12 }}>无</span>
+        )}
+        <span style={{ color: "var(--text-sub)", fontSize: 13, marginLeft: 8 }}>手动标签</span>
+        <Select
+          mode="tags"
+          value={editingTags}
+          options={tagSuggestions.map((item) => ({ label: item, value: item }))}
+          placeholder="输入手动标签"
+          style={{ minWidth: 220 }}
+          onChange={(values) => {
+            const next = values.map((item) => String(item)).filter((item) => item.trim().length > 0);
+            setEditingTags(Array.from(new Set(next)));
+          }}
+        />
+        <Button
+          type="primary"
+          size="small"
+          loading={savingTags}
+          onClick={() => void handleSaveTags()}
+          disabled={!onUpdateManualTags}
+        >
+          保存标签
+        </Button>
       </div>
 
       {/* Stage */}

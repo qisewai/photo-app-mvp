@@ -45,9 +45,12 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.FilterList
@@ -59,14 +62,17 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -126,6 +132,7 @@ import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
 import com.example.photoapp.ui.MediaFilter
 import com.example.photoapp.ui.PhotoViewModel
+import com.example.photoapp.ui.TagSourceFilter
 import com.example.photoapp.ui.components.ActionButton
 import com.example.photoapp.ui.components.EmptyState
 import com.example.photoapp.ui.components.ImmersivePhotoViewer
@@ -280,11 +287,14 @@ fun ModernPhotoScreen(
     if (!state.isLoggedIn) return
 
     val galleryGridState = rememberLazyGridState()
+    val searchGridState = rememberLazyGridState()
     val albumGridState = rememberLazyGridState()
     // 当前大图查看器选中的照片 UID。
     var viewerPhotoId by rememberSaveable { mutableStateOf<String?>(null) }
     // 大图来源：`false` 表示图库，`true` 表示相册目录。
     var viewerFromAlbum by rememberSaveable { mutableStateOf(false) }
+    // 大图来源：`true` 表示搜索结果。
+    var viewerFromSearch by rememberSaveable { mutableStateOf(false) }
     // 共享元素起点：记录被点击缩略图在窗口中的位置。
     var viewerLaunchBounds by remember { mutableStateOf<Rect?>(null) }
     // 每次打开详情递增，用于强制重建详情组件，避免内部状态残留。
@@ -345,7 +355,11 @@ fun ModernPhotoScreen(
 
     // 切到非图片列表 tab 时关闭大图查看器，避免返回层级混乱。
     LaunchedEffect(bottomTab) {
-        if (bottomTab != BottomTab.Gallery && bottomTab != BottomTab.Albums) {
+        if (
+            bottomTab != BottomTab.Gallery &&
+            bottomTab != BottomTab.Search &&
+            bottomTab != BottomTab.Albums
+        ) {
             viewerPhotoId = null
             viewerLaunchBounds = null
         }
@@ -406,6 +420,7 @@ fun ModernPhotoScreen(
                     paddingValues = paddingValues,
                     onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = false
+                        viewerFromSearch = false
                         // 仅使用本次点击实时 bounds，避免使用陈旧缓存导致起点错位。
                         viewerLaunchBounds = bounds.takeIf(::isValidLaunchBounds)
                         viewerSessionToken += 1
@@ -423,11 +438,22 @@ fun ModernPhotoScreen(
             }
 
             BottomTab.Search -> {
-                FeaturePlaceholder(
-                    text = "搜索页开发中",
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(paddingValues)
+                SearchTabContent(
+                    state = state,
+                    gridState = searchGridState,
+                    paddingValues = paddingValues,
+                    onKeywordChange = { keyword -> viewModel.updateSearchKeyword(keyword) },
+                    onAddTag = { tag -> viewModel.addSearchTag(tag) },
+                    onRemoveTag = { tag -> viewModel.removeSearchTag(tag) },
+                    onClearTags = { viewModel.clearSearchTags() },
+                    onSourceFilterChange = { filter -> viewModel.changeSearchTagSourceFilter(filter) },
+                    onPhotoClick = { photoUid, bounds ->
+                        viewerFromAlbum = false
+                        viewerFromSearch = true
+                        viewerLaunchBounds = bounds.takeIf(::isValidLaunchBounds)
+                        viewerSessionToken += 1
+                        viewerPhotoId = photoUid
+                    }
                 )
             }
 
@@ -451,6 +477,7 @@ fun ModernPhotoScreen(
                     onOpenParentFolder = { viewModel.openAlbumParentFolder() },
                     onPhotoClick = { photoUid, bounds ->
                         viewerFromAlbum = true
+                        viewerFromSearch = false
                         // 仅使用本次点击实时 bounds，避免使用陈旧缓存导致起点错位。
                         viewerLaunchBounds = bounds.takeIf(::isValidLaunchBounds)
                         viewerSessionToken += 1
@@ -476,11 +503,26 @@ fun ModernPhotoScreen(
         }
     }
 
-    val viewerPhotos = if (viewerFromAlbum) state.albumPhotos else filteredGalleryPhotos
+    val viewerPhotos = when {
+        viewerFromAlbum -> state.albumPhotos
+        viewerFromSearch -> state.searchResults
+        else -> filteredGalleryPhotos
+    }
+    // 搜索/相册来源使用子列表计数；仅图库沿用照片墙全局序号。
+    val viewerDisplayIndexByUid = if (!viewerFromAlbum && !viewerFromSearch) {
+        wallIndexInfo.first
+    } else {
+        emptyMap()
+    }
+    val viewerDisplayTotalCount = if (!viewerFromAlbum && !viewerFromSearch) {
+        wallIndexInfo.second
+    } else {
+        null
+    }
     if (
         viewerPhotoId != null &&
         viewerPhotos.isNotEmpty() &&
-        (bottomTab == BottomTab.Gallery || bottomTab == BottomTab.Albums)
+        (bottomTab == BottomTab.Gallery || bottomTab == BottomTab.Search || bottomTab == BottomTab.Albums)
     ) {
         val startIndex = viewerPhotos.indexOfFirst { it.uid == viewerPhotoId }.coerceAtLeast(0)
         key(viewerSessionToken) {
@@ -488,8 +530,8 @@ fun ModernPhotoScreen(
                 photos = viewerPhotos,
                 startIndex = startIndex,
                 // 详情页显示使用“照片墙全局槽位”计数，不随详情子列表变化。
-                displayIndexByUid = wallIndexInfo.first,
-                displayTotalCount = wallIndexInfo.second,
+                displayIndexByUid = viewerDisplayIndexByUid,
+                displayTotalCount = viewerDisplayTotalCount,
                 onDismiss = {
                     viewerPhotoId = null
                     viewerLaunchBounds = null
@@ -902,6 +944,233 @@ private fun GalleryTabContent(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SearchTabContent(
+    state: com.example.photoapp.ui.PhotoUiState,
+    gridState: LazyGridState,
+    paddingValues: PaddingValues,
+    onKeywordChange: (String) -> Unit,
+    onAddTag: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+    onClearTags: () -> Unit,
+    onSourceFilterChange: (TagSourceFilter) -> Unit,
+    onPhotoClick: (String, Rect?) -> Unit
+) {
+    val emptySubtitle = remember(state.searchMessage) {
+        if (state.searchMessage.isNotBlank()) state.searchMessage else "添加标签后开始搜索"
+    }
+    // 搜索区：输入关键词 -> 选择标签 -> 自动触发查询。
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(paddingValues)
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = state.searchKeyword,
+                onValueChange = onKeywordChange,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("标签搜索") },
+                placeholder = { Text("输入标签后点右侧放大镜添加") },
+                trailingIcon = {
+                    IconButton(
+                        onClick = { onAddTag(state.searchKeyword) }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "添加标签"
+                        )
+                    }
+                }
+            )
+
+            TagSourceSegment(
+                currentFilter = state.searchTagSourceFilter,
+                onFilterChange = onSourceFilterChange
+            )
+
+            if (state.searchSelectedTags.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(state.searchSelectedTags, key = { tag -> "selected-$tag" }) { tag ->
+                        InputChip(
+                            selected = true,
+                            onClick = { onRemoveTag(tag) },
+                            label = { Text(tag, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "移除标签",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (state.searchTagSuggestions.isNotEmpty()) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(
+                        state.searchTagSuggestions,
+                        key = { item -> "suggest-${item.id}" }
+                    ) { tag ->
+                        AssistChip(
+                            onClick = { onAddTag(tag.name) },
+                            label = {
+                                val sourceLabel = if (tag.source == "location") "地名" else "手动"
+                                Text("${tag.name} · $sourceLabel")
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (state.searchSelectedTags.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    ActionButton(
+                        text = "清空标签",
+                        onClick = onClearTags
+                    )
+                }
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            SearchResultGrid(
+                state = state,
+                gridState = gridState,
+                onPhotoClick = onPhotoClick,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (state.searchLoading && state.searchResults.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.86f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "搜索中...",
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!state.searchLoading && state.searchResults.isEmpty()) {
+                EmptyState(
+                    title = "暂无搜索结果",
+                    subtitle = emptySubtitle,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchResultGrid(
+    state: com.example.photoapp.ui.PhotoUiState,
+    gridState: LazyGridState,
+    onPhotoClick: (String, Rect?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (state.searchLoading && state.searchResults.isEmpty()) {
+        Box(
+            modifier = modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
+        ) {
+            LoadingIndicator(visible = true)
+        }
+        return
+    }
+    if (state.searchResults.isEmpty()) {
+        return
+    }
+    // 结果网格复用图库单元，保持视频角标/时长/点击预览行为一致。
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        state = gridState,
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        state.searchResults.forEach { photo ->
+            item(key = "search-photo-${photo.uid}") {
+                GalleryPhotoCell(
+                    photo = photo,
+                    adminToken = state.authToken,
+                    isScrolling = gridState.isScrollInProgress,
+                    onClick = { bounds -> onPhotoClick(photo.uid, bounds) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TagSourceSegment(
+    currentFilter: TagSourceFilter,
+    onFilterChange: (TagSourceFilter) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val segmentBackground = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f)
+    val selectedBackground = MaterialTheme.colorScheme.surface
+    val textColor = MaterialTheme.colorScheme.onSurface
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = segmentBackground
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            SegmentButton(
+                text = TagSourceFilter.ALL.label,
+                selected = currentFilter == TagSourceFilter.ALL,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(TagSourceFilter.ALL) }
+            )
+            SegmentButton(
+                text = TagSourceFilter.MANUAL.label,
+                selected = currentFilter == TagSourceFilter.MANUAL,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(TagSourceFilter.MANUAL) }
+            )
+            SegmentButton(
+                text = TagSourceFilter.LOCATION.label,
+                selected = currentFilter == TagSourceFilter.LOCATION,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(TagSourceFilter.LOCATION) }
+            )
         }
     }
 }

@@ -75,6 +75,15 @@ data class ScanJobItem(
 }
 
 /**
+ * 标签条目
+ */
+data class TagItem(
+    val id: Long,
+    val name: String,
+    val source: String // "manual" | "location"
+)
+
+/**
  * 照片条目 - 更新与后端一致
  */
 data class PhotoItem(
@@ -86,7 +95,9 @@ data class PhotoItem(
     @SerializedName("media_type") val mediaType: String = "image",
     @SerializedName("duration_ms") val durationMs: Long? = null,
     val width: Int? = null,
-    val height: Int? = null
+    val height: Int? = null,
+    val tags: List<TagItem> = emptyList(),
+    @SerializedName("location_label") val locationLabel: String? = null
 )
 
 /**

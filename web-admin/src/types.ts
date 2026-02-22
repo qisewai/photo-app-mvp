@@ -46,6 +46,28 @@ export interface ScanJobItem {
   error_message: string | null; // 失败错误信息
 }
 
+export interface GeoTagJobItem {
+  job_id: string; // 地名标签任务 ID
+  user_id: number; // 任务所属用户 ID
+  status: "queued" | "running" | "success" | "failed" | "stopped"; // 任务状态
+  queued_at: number; // 排队时间（秒级时间戳）
+  started_at: number | null; // 开始时间（秒级时间戳）
+  finished_at: number | null; // 完成时间（秒级时间戳）
+  total: number; // 总待处理数量
+  processed: number; // 已处理数量
+  success: number; // 成功数量
+  failed: number; // 失败数量
+  current_photo_id: number | null; // 当前处理照片 ID
+  stop_requested: boolean; // 是否请求停止
+  error_message: string | null; // 错误信息
+}
+
+export interface TagItem {
+  id: number; // 标签 ID
+  name: string; // 标签名称
+  source: "manual" | "location"; // 标签来源
+}
+
 export interface PhotoItem {
   id: number; // 图片主键 ID
   file_name: string; // 图片文件名
@@ -56,6 +78,8 @@ export interface PhotoItem {
   duration_ms: number | null; // 视频时长（毫秒）
   width: number | null; // 媒体宽度
   height: number | null; // 媒体高度
+  tags?: TagItem[]; // 标签列表
+  location_label?: string | null; // 地名标签文本
 }
 
 export interface PhotoListResponse {
