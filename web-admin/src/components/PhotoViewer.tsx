@@ -69,6 +69,28 @@ export function PhotoViewer({
   }, [open]);
 
   useEffect(() => {
+    if (!open || !isVideo) {
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) {
+      return;
+    }
+    // 打开详情或切换到视频时尝试自动播放（可能受浏览器自动播放策略限制）。
+    const tryPlay = () => {
+      void video.play().catch(() => {});
+    };
+    if (video.readyState >= 2) {
+      tryPlay();
+      return;
+    }
+    video.addEventListener("loadeddata", tryPlay, { once: true });
+    return () => {
+      video.removeEventListener("loadeddata", tryPlay);
+    };
+  }, [index, isVideo, open, rawUrl]);
+
+  useEffect(() => {
     if (!open) {
       return;
     }
@@ -165,6 +187,7 @@ export function PhotoViewer({
             ref={videoRef}
             src={rawUrl}
             poster={previewUrl}
+            autoPlay
             controls
             preload="metadata"
             playsInline

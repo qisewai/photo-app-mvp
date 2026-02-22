@@ -56,11 +56,19 @@ export function stopAdminScanJob(token: string, jobId: string) {
   });
 }
 
-export function fetchAdminPhotos(token: string, page: number, pageSize: number) {
+export function fetchAdminPhotos(
+  token: string,
+  page: number,
+  pageSize: number,
+  mediaType?: "image" | "video"
+) {
   const params = new URLSearchParams({
     page: String(page),
     page_size: String(pageSize),
   });
+  if (mediaType) {
+    params.set("media_type", mediaType);
+  }
   return requestJson<PhotoListResponse>(`/api/v1/admin/media?${params.toString()}`, {
     token,
   });

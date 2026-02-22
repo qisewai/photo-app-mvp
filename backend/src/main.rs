@@ -82,6 +82,7 @@ struct ScanResponse {
 struct PhotoListQuery {
     page: Option<u32>,
     page_size: Option<u32>,
+    media_type: Option<String>, // 可选媒体类型筛选（image/video）
     anchor_day: Option<String>,
     // 全局序号锚点：0 表示最新一张，越大越旧。
     // 用于“滑块按照片总数定位”的场景，避免日期不连续导致的跳变。
@@ -2606,6 +2607,10 @@ async fn list_photos_core(
         .anchor_mode
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let media_type_filter = query
+        .media_type
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     if anchor_day.is_some() && anchor_index.is_some() {
         return Err((
@@ -2642,6 +2647,14 @@ async fn list_photos_core(
             "使用 anchor_day 时 anchor_mode 应为 day".to_string(),
         ));
     }
+    if let Some(media_type) = media_type_filter.as_deref() {
+        if media_type != "image" && media_type != "video" {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "media_type 仅支持 image 或 video".to_string(),
+            ));
+        }
+    }
 
     let db_path = state.db_path.clone();
     let items = tokio::task::spawn_blocking(move || {
@@ -2651,8 +2664,11 @@ async fn list_photos_core(
             // 以“全局序号”定位锚点：0=最新，total-1=最旧。
             // 这样滑块可以按“照片总数进度”跳转，不受日期不连续影响。
             let total: i64 = conn.query_row(
-                "SELECT COUNT(1) FROM photos WHERE user_id = ?1",
-                params![user_id],
+                "SELECT COUNT(1)
+                 FROM photos
+                 WHERE user_id = ?1
+                   AND (?2 IS NULL OR media_type = ?2)",
+                params![user_id, media_type_filter.as_deref()],
                 |row| row.get(0),
             )?;
             if total > 0 {
@@ -2666,10 +2682,11 @@ async fn list_photos_core(
                     "SELECT id, modified_ts
                      FROM photos
                      WHERE user_id = ?1
+                       AND (?3 IS NULL OR media_type = ?3)
                        AND strftime('%Y-%m-%d', modified_ts, 'unixepoch', 'localtime') <= ?2
                      ORDER BY modified_ts DESC, id DESC
                      LIMIT 1",
-                    params![user_id, anchor_day_value],
+                    params![user_id, anchor_day_value, media_type_filter.as_deref()],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
                 .optional()?;
@@ -2679,9 +2696,10 @@ async fn list_photos_core(
                     "SELECT id, modified_ts
                      FROM photos
                      WHERE user_id = ?1
+                       AND (?2 IS NULL OR media_type = ?2)
                      ORDER BY modified_ts ASC, id ASC
                      LIMIT 1",
-                    params![user_id],
+                    params![user_id, media_type_filter.as_deref()],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
                 .optional()?
@@ -2694,8 +2712,9 @@ async fn list_photos_core(
                     "SELECT COUNT(1)
                      FROM photos
                      WHERE user_id = ?1
+                       AND (?4 IS NULL OR media_type = ?4)
                        AND (modified_ts > ?2 OR (modified_ts = ?2 AND id > ?3))",
-                    params![user_id, anchor_ts, anchor_id],
+                    params![user_id, anchor_ts, anchor_id, media_type_filter.as_deref()],
                     |row| row.get(0),
                 )?;
                 effective_offset = anchor_offset + offset;
@@ -2706,12 +2725,18 @@ async fn list_photos_core(
             "SELECT id, file_name, file_size, modified_ts, path, media_type, duration_ms, width, height
              FROM photos
              WHERE user_id = ?1
+               AND (?2 IS NULL OR media_type = ?2)
              ORDER BY modified_ts DESC, id DESC
-             LIMIT ?2 OFFSET ?3",
+             LIMIT ?3 OFFSET ?4",
         )?;
 
         let rows = stmt.query_map(
-            params![user_id, page_size as i64, effective_offset],
+            params![
+                user_id,
+                media_type_filter.as_deref(),
+                page_size as i64,
+                effective_offset
+            ],
             |row| {
                 Ok(PhotoItem {
                     id: row.get(0)?,

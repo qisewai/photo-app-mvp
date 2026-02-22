@@ -81,6 +81,18 @@ function buildGeoJson(items: GeoPhotoItem[]) {
   };
 }
 
+function isSameIdSet(next: Set<number>, prev: Set<number>): boolean {
+  if (next.size !== prev.size) {
+    return false;
+  }
+  for (const id of next) {
+    if (!prev.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function MapPage() {
   const { token, handleApiError } = useAdminOutletContext();
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -92,6 +104,8 @@ export function MapPage() {
 
   const [mapReady, setMapReady] = useState(false);
   const [viewport, setViewport] = useState<MapViewport | null>(null);
+  // 当前缩放层级下处于“未聚合单点（蓝点）”状态的照片 ID 集合。
+  const [singlePointPhotoIds, setSinglePointPhotoIds] = useState<Set<number>>(new Set());
   const [viewer, setViewer] = useState<ViewerState>({
     open: false,
     index: 0,
@@ -226,15 +240,46 @@ export function MapPage() {
     });
   }, []);
 
+  const syncSinglePointPhotoIds = useCallback(() => {
+    const map = mapRef.current;
+    if (!map || !map.isStyleLoaded()) {
+      return;
+    }
+    const source = map.getSource(MAP_SOURCE_ID);
+    if (!source) {
+      return;
+    }
+
+    const nextIds = new Set<number>();
+    const features = map.querySourceFeatures(MAP_SOURCE_ID);
+    for (const feature of features) {
+      const props = feature.properties as Record<string, unknown> | undefined;
+      if (!props) {
+        continue;
+      }
+      // point_count 存在表示聚合点；只保留未聚合单点。
+      if (props.point_count !== undefined && props.point_count !== null) {
+        continue;
+      }
+      const photoId = Number(props.id);
+      if (Number.isFinite(photoId)) {
+        nextIds.add(photoId);
+      }
+    }
+
+    setSinglePointPhotoIds((prev) => (isSameIdSet(nextIds, prev) ? prev : nextIds));
+  }, []);
+
   const scheduleViewportSync = useCallback(() => {
     if (viewportTimerRef.current !== null) {
       window.clearTimeout(viewportTimerRef.current);
     }
     viewportTimerRef.current = window.setTimeout(() => {
       syncViewport();
+      syncSinglePointPhotoIds();
       viewportTimerRef.current = null;
     }, VIEWPORT_DEBOUNCE_MS);
-  }, [syncViewport]);
+  }, [syncSinglePointPhotoIds, syncViewport]);
 
   useEffect(() => {
     const container = mapContainerRef.current;
@@ -412,6 +457,7 @@ export function MapPage() {
 
       setMapReady(true);
       syncViewport();
+      syncSinglePointPhotoIds();
     });
 
     map.on("moveend", scheduleViewportSync);
@@ -427,7 +473,7 @@ export function MapPage() {
       mapRef.current = null;
       setMapReady(false);
     };
-  }, [clearThumbnailMarkers, openViewerFromGeoItems, scheduleViewportSync, syncViewport]);
+  }, [clearThumbnailMarkers, openViewerFromGeoItems, scheduleViewportSync, syncSinglePointPhotoIds, syncViewport]);
 
   const viewportKey = useMemo(() => {
     if (!viewport) {
@@ -494,18 +540,28 @@ export function MapPage() {
     if (heatSource) {
       (heatSource as GeoJSONSource).setData(geoJson as GeoJSON.FeatureCollection);
     }
-  }, [geoJson, mapReady]);
+    // 数据换帧后同步当前“单点蓝点”集合，驱动单点缩略图显示。
+    window.requestAnimationFrame(() => {
+      syncSinglePointPhotoIds();
+    });
+  }, [geoJson, mapReady, syncSinglePointPhotoIds]);
 
   const currentZoom = viewport?.zoom ?? 0;
   // 地图缩放超过聚合最大层级后，直接切换为缩略图模式。
   const inThumbMode = currentZoom > CLUSTER_MAX_ZOOM;
+  // 在聚合模式下，单点蓝点也显示为缩略图。
+  const hasSinglePointThumbs = singlePointPhotoIds.size > 0;
+  const shouldShowThumbMarkers = inThumbMode || hasSinglePointThumbs;
   const thumbItems = useMemo(() => {
-    if (!inThumbMode) {
+    if (inThumbMode) {
+      // 取消缩略图上限，先观察真实场景流畅度。
+      return geoItems;
+    }
+    if (!hasSinglePointThumbs) {
       return [] as GeoPhotoItem[];
     }
-    // 取消缩略图上限，先观察真实场景流畅度。
-    return geoItems;
-  }, [geoItems, inThumbMode]);
+    return geoItems.filter((item) => singlePointPhotoIds.has(item.id));
+  }, [geoItems, hasSinglePointThumbs, inThumbMode, singlePointPhotoIds]);
   useEffect(() => {
     thumbItemsRef.current = thumbItems;
   }, [thumbItems]);
@@ -516,11 +572,11 @@ export function MapPage() {
       return;
     }
     // 进入缩略图模式时隐藏蓝点层，避免与缩略图重复或过渡闪烁。
-    const hidePointLayer = inThumbMode;
+    const hidePointLayer = shouldShowThumbMarkers;
     if (map.getLayer(LAYER_POINT)) {
       map.setLayoutProperty(LAYER_POINT, "visibility", hidePointLayer ? "none" : "visible");
     }
-  }, [inThumbMode, mapReady]);
+  }, [mapReady, shouldShowThumbMarkers]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -539,8 +595,8 @@ export function MapPage() {
     <div className="admin-page-grid">
       <Card className="page-card map-page-card" bordered={false}>
         <div className="map-meta-row">
-          <Tag color={inThumbMode ? "processing" : "default"}>
-            {inThumbMode ? "缩略图模式" : "聚合模式"}
+          <Tag color={shouldShowThumbMarkers ? "processing" : "default"}>
+            {inThumbMode ? "缩略图模式" : hasSinglePointThumbs ? "聚合+单点缩略图" : "聚合模式"}
           </Tag>
           <Typography.Text type="secondary">
             当前视野照片：{mapQuery.data?.total_in_bbox ?? 0}

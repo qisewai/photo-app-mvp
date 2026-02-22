@@ -44,10 +44,16 @@ export function GalleryPage() {
   const [viewer, setViewer] = useState<ViewerState>({ open: false, index: 0 });
 
   const photosQuery = useInfiniteQuery({
-    queryKey: ["adminPhotos", token],
+    queryKey: ["adminPhotos", token, categoryFilter],
     enabled: Boolean(token),
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => fetchAdminPhotos(token, Number(pageParam), PAGE_SIZE),
+    queryFn: ({ pageParam }) =>
+      fetchAdminPhotos(
+        token,
+        Number(pageParam),
+        PAGE_SIZE,
+        categoryFilter === "all" ? undefined : categoryFilter
+      ),
     getNextPageParam: (lastPage, allPages) => {
       if (lastPage.items.length < PAGE_SIZE) {
         return undefined;
@@ -75,8 +81,49 @@ export function GalleryPage() {
     if (categoryFilter === "all") {
       return photos;
     }
-    return photos.filter((item) => item.media_type === categoryFilter);
+    // 兼容历史数据中的大小写差异，统一按小写比较媒体类型。
+    return photos.filter((item) => (item.media_type ?? "").toLowerCase() === categoryFilter);
   }, [categoryFilter, photos]);
+
+  const backendAlreadyFilteredByCategory = useMemo(() => {
+    if (categoryFilter === "all") {
+      return true;
+    }
+    if (photos.length === 0) {
+      return true;
+    }
+    // 若当前已加载数据全部匹配类别，视为后端已生效筛选。
+    return photos.every((item) => (item.media_type ?? "").toLowerCase() === categoryFilter);
+  }, [categoryFilter, photos]);
+
+  useEffect(() => {
+    // 兼容旧后端（不支持 media_type）：
+    // 当后端返回混合媒体且当前类别为空时，自动补页直到命中该类别或翻完。
+    if (categoryFilter === "all") {
+      return;
+    }
+    if (backendAlreadyFilteredByCategory) {
+      return;
+    }
+    if (photosQuery.isLoading || photosQuery.isFetchingNextPage) {
+      return;
+    }
+    if (!photosQuery.hasNextPage) {
+      return;
+    }
+    if (filteredPhotos.length > 0) {
+      return;
+    }
+    void photosQuery.fetchNextPage();
+  }, [
+    backendAlreadyFilteredByCategory,
+    categoryFilter,
+    filteredPhotos.length,
+    photosQuery.fetchNextPage,
+    photosQuery.hasNextPage,
+    photosQuery.isFetchingNextPage,
+    photosQuery.isLoading,
+  ]);
 
   const buildPreviewUrl = useCallback(
     (path: string, size: "thumb" | "viewer" = "viewer") => {
@@ -159,6 +206,7 @@ export function GalleryPage() {
             </div>
           ) : (
             <PhotoWall
+              key={`${categoryFilter}-${groupMode}`}
               photos={filteredPhotos}
               groupMode={groupMode}
               buildPreviewUrl={buildPreviewUrl}
