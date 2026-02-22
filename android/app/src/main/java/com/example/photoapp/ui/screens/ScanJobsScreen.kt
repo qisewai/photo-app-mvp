@@ -367,7 +367,7 @@ private fun ScanJobCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 StatItem("已扫描", job.scannedFiles.toString())
-                StatItem("图片", job.imageFiles.toString())
+                StatItem("媒体", job.mediaFiles.toString())
                 StatItem("新增", job.indexedFiles.toString())
                 StatItem("更新", job.updatedFiles.toString())
             }

@@ -1,6 +1,7 @@
 package com.example.photoapp.ui.components
 
 import android.app.Activity
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -80,9 +81,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import coil.size.Precision
@@ -363,31 +368,50 @@ fun ImmersivePhotoViewer(
                 key = { photos.getOrNull(it)?.uid ?: it }
             ) { page ->
                 val photo = photos[page]
-                ZoomableImageUnified(
-                    photo = photo,
-                    onTap = {
-                        if (detailVisible) {
-                            detailVisible = false
-                        } else {
-                            controlsVisible = !controlsVisible
-                        }
-                    },
-                    onSwipeUp = {
-                        detailVisible = true
-                        controlsVisible = false
-                    },
-                    onZoomStateChanged = { zoomed ->
-                        pagerScrollEnabled = !zoomed
-                    },
-                    onDismiss = animatedDismiss,
-                    onDismissDrag = { progress ->
-                        backgroundAlpha = 1f - progress
-                    },
-                    onDismissDragEnd = {
-                        backgroundAlpha = 1f
-                    },
-                    adminToken = adminToken
-                )
+                if (isVideoMedia(photo.mediaType)) {
+                    VideoPlayerUnified(
+                        photo = photo,
+                        isActive = page == pagerState.currentPage,
+                        onTap = {
+                            if (detailVisible) {
+                                detailVisible = false
+                            } else {
+                                controlsVisible = !controlsVisible
+                            }
+                        },
+                        onSwipeUp = {
+                            detailVisible = true
+                            controlsVisible = false
+                        },
+                        adminToken = adminToken
+                    )
+                } else {
+                    ZoomableImageUnified(
+                        photo = photo,
+                        onTap = {
+                            if (detailVisible) {
+                                detailVisible = false
+                            } else {
+                                controlsVisible = !controlsVisible
+                            }
+                        },
+                        onSwipeUp = {
+                            detailVisible = true
+                            controlsVisible = false
+                        },
+                        onZoomStateChanged = { zoomed ->
+                            pagerScrollEnabled = !zoomed
+                        },
+                        onDismiss = animatedDismiss,
+                        onDismissDrag = { progress ->
+                            backgroundAlpha = 1f - progress
+                        },
+                        onDismissDragEnd = {
+                            backgroundAlpha = 1f
+                        },
+                        adminToken = adminToken
+                    )
+                }
             }
 
             // 共享元素浮层：布局未就绪时也先画出“起点缩略图”，避免首帧闪出全屏详情图。
@@ -1152,7 +1176,119 @@ private fun ZoomableImageUnified(
     }
 }
 
+@Composable
+private fun VideoPlayerUnified(
+    photo: UnifiedPhotoItem,
+    isActive: Boolean,
+    onTap: () -> Unit,
+    onSwipeUp: () -> Unit,
+    adminToken: String? = null,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val swipeUpThresholdPx = with(density) { 72.dp.toPx() }
+    val videoModel = buildViewerVideoModel(photo, adminToken)
+    var playerViewRef by remember(photo.uid) { mutableStateOf<PlayerView?>(null) }
+    val player = remember(context, photo.uid, videoModel) {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = false
+            if (!videoModel.isNullOrBlank()) {
+                setMediaItem(MediaItem.fromUri(Uri.parse(videoModel)))
+                prepare()
+            }
+        }
+    }
+
+    DisposableEffect(player) {
+        onDispose {
+            playerViewRef = null
+            player.release()
+        }
+    }
+
+    LaunchedEffect(isActive, player) {
+        if (isActive) {
+            // 当前页视频自动播放
+            player.playWhenReady = true
+            player.play()
+        } else {
+            // 非当前页暂停，避免后台继续出声
+            if (player.isPlaying) {
+                player.pause()
+            }
+            player.playWhenReady = false
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .pointerInput(photo.uid) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    var drag = Offset.Zero
+                    val tapSlop = viewConfiguration.touchSlop
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull() ?: break
+                        if (!change.pressed) {
+                            val dx = abs(drag.x)
+                            val dy = abs(drag.y)
+                            if (dx < tapSlop && dy < tapSlop) {
+                                // 单击视频：显示播放器控制按钮（默认隐藏）。
+                                playerViewRef?.showController()
+                                onTap()
+                            } else if (-drag.y > swipeUpThresholdPx && dy > dx * 1.2f) {
+                                onSwipeUp()
+                            }
+                            break
+                        }
+                        if (change.positionChanged()) {
+                            drag += change.positionChange()
+                        }
+                    }
+                }
+            }
+    ) {
+        if (videoModel.isNullOrBlank()) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "当前视频无法播放",
+                    color = Color.White.copy(alpha = 0.88f),
+                    fontSize = 14.sp
+                )
+            }
+        } else {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { viewContext ->
+                    PlayerView(viewContext).apply {
+                        // 进入视频详情后默认隐藏原生播放控件，避免覆盖画面。
+                        useController = true
+                        controllerAutoShow = false
+                        controllerHideOnTouch = true
+                        this.player = player
+                        hideController()
+                        playerViewRef = this
+                    }
+                },
+                update = { playerView ->
+                    playerView.player = player
+                    playerViewRef = playerView
+                }
+            )
+        }
+    }
+}
+
 private fun buildViewerImageModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
+    if (isVideoMedia(photo.mediaType)) {
+        return buildViewerThumbModel(photo, adminToken)
+    }
     if (!photo.localUri.isNullOrBlank()) {
         return photo.localUri
     }
@@ -1167,6 +1303,20 @@ private fun buildViewerImageModel(photo: UnifiedPhotoItem, adminToken: String?):
             size = "viewer",
             token = adminToken
         )
+    }
+}
+
+private fun buildViewerVideoModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
+    if (!photo.localUri.isNullOrBlank()) {
+        return photo.localUri
+    }
+    if (photo.cloudPath.isNullOrBlank()) {
+        return null
+    }
+    return if (adminToken.isNullOrBlank()) {
+        ApiConfig.buildRawPhotoUrl(photo.cloudPath)
+    } else {
+        ApiConfig.buildAdminRawPhotoUrl(path = photo.cloudPath, token = adminToken)
     }
 }
 
@@ -1419,7 +1569,7 @@ private fun PhotoMetaPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "照片详细信息",
+                    text = "媒体详细信息",
                     color = contentColor,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
@@ -1458,11 +1608,14 @@ private fun PhotoMetaPanel(
                     )
                 }
 
-                val resolution = if (meta?.width != null && meta.height != null) {
-                    "${meta.width} x ${meta.height}"
+                val width = meta?.width ?: photo?.width
+                val height = meta?.height ?: photo?.height
+                val resolution = if (width != null && height != null) {
+                    "$width x $height"
                 } else {
                     null
                 }
+                val mediaType = meta?.mediaType ?: photo?.mediaType
                 val camera = listOfNotNull(meta?.make, meta?.model)
                     .joinToString(" ")
                     .ifBlank { null }
@@ -1471,11 +1624,16 @@ private fun PhotoMetaPanel(
                 } else {
                     null
                 }
+                val durationText = formatMediaDuration(meta?.durationMs ?: photo?.durationMs)
 
                 MetaRow("文件名", meta?.fileName ?: photo?.fileName, contentColor)
+                MetaRow("媒体类型", mediaTypeLabel(mediaType), contentColor)
                 MetaRow("拍摄时间", meta?.dateTimeOriginal ?: photo?.let { formatPhotoDate(it.modifiedTs) }, contentColor)
                 MetaRow("文件大小", meta?.fileSize?.let { formatFileSize(it) } ?: photo?.let { formatFileSize(it.fileSize) }, contentColor)
                 MetaRow("分辨率", resolution, contentColor)
+                MetaRow("时长", durationText, contentColor)
+                MetaRow("视频编码", meta?.videoCodec, contentColor)
+                MetaRow("音频编码", meta?.audioCodec, contentColor)
                 MetaRow("相机", camera, contentColor)
                 MetaRow("镜头", meta?.lensModel, contentColor)
                 MetaRow("光圈", meta?.fNumber, contentColor)
@@ -1522,7 +1680,13 @@ private fun MetaRow(label: String, value: String?, contentColor: Color) {
 private fun formatPhotoInfo(photo: UnifiedPhotoItem): String {
     val date = formatPhotoDate(photo.modifiedTs)
     val size = formatFileSize(photo.fileSize)
-    return "$date · $size"
+    val duration = formatMediaDuration(photo.durationMs)
+    val media = mediaTypeLabel(photo.mediaType)
+    return if (!duration.isNullOrBlank()) {
+        "$media · $date · $size · $duration"
+    } else {
+        "$media · $date · $size"
+    }
 }
 
 private fun formatPhotoDate(timestampSec: Long): String {
@@ -1542,4 +1706,30 @@ private fun formatFileSize(bytes: Long): String {
         bytes >= 1_024 -> String.format("%.2f KB", bytes / 1_024.0)
         else -> "$bytes B"
     }
+}
+
+private fun mediaTypeLabel(mediaType: String?): String? {
+    return when {
+        mediaType.equals("video", ignoreCase = true) -> "视频"
+        mediaType.equals("image", ignoreCase = true) -> "图片"
+        mediaType.isNullOrBlank() -> null
+        else -> mediaType
+    }
+}
+
+private fun formatMediaDuration(durationMs: Long?): String? {
+    val value = durationMs?.takeIf { it > 0L } ?: return null
+    val totalSeconds = value / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0) {
+        String.format("%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format("%02d:%02d", minutes, seconds)
+    }
+}
+
+private fun isVideoMedia(mediaType: String?): Boolean {
+    return mediaType.equals("video", ignoreCase = true)
 }

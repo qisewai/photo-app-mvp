@@ -41,7 +41,8 @@ data class HeicToolStatusResponse(
  */
 data class ScanResponse(
     @SerializedName("scanned_files") val scannedFiles: Int,
-    @SerializedName("image_files") val imageFiles: Int
+    // 后端已切换为 media_files，alternate 兼容历史字段名。
+    @SerializedName(value = "media_files", alternate = ["image_files"]) val mediaFiles: Int
 )
 
 /**
@@ -58,7 +59,8 @@ data class ScanJobItem(
     @SerializedName("finished_at") val finishedAt: Long?,
     @SerializedName("current_file") val currentFile: String?,
     @SerializedName("scanned_files") val scannedFiles: Int,
-    @SerializedName("image_files") val imageFiles: Int,
+    // 后端已切换为 media_files，alternate 兼容历史字段名。
+    @SerializedName(value = "media_files", alternate = ["image_files"]) val mediaFiles: Int,
     @SerializedName("indexed_files") val indexedFiles: Int,
     @SerializedName("updated_files") val updatedFiles: Int,
     @SerializedName("removed_files") val removedFiles: Int,
@@ -80,7 +82,11 @@ data class PhotoItem(
     @SerializedName("file_name") val fileName: String,
     @SerializedName("file_size") val fileSize: Long,
     @SerializedName("modified_ts") val modifiedTs: Long,
-    val path: String
+    val path: String,
+    @SerializedName("media_type") val mediaType: String = "image",
+    @SerializedName("duration_ms") val durationMs: Long? = null,
+    val width: Int? = null,
+    val height: Int? = null
 )
 
 /**
@@ -149,7 +155,11 @@ data class PhotoWindowItem(
     @SerializedName("file_name") val fileName: String,
     @SerializedName("file_size") val fileSize: Long,
     @SerializedName("modified_ts") val modifiedTs: Long,
-    val path: String
+    val path: String,
+    @SerializedName("media_type") val mediaType: String = "image",
+    @SerializedName("duration_ms") val durationMs: Long? = null,
+    val width: Int? = null,
+    val height: Int? = null
 )
 
 /**
@@ -166,12 +176,16 @@ data class PhotoWindowResponse(
  * 照片 EXIF/元信息
  */
 data class PhotoMetaResponse(
+    @SerializedName("media_type") val mediaType: String? = null,
     @SerializedName("file_name") val fileName: String,
     val path: String,
     @SerializedName("file_size") val fileSize: Long,
     @SerializedName("modified_ts") val modifiedTs: Long,
+    @SerializedName("duration_ms") val durationMs: Long? = null,
     val width: Int?,
     val height: Int?,
+    @SerializedName("video_codec") val videoCodec: String? = null,
+    @SerializedName("audio_codec") val audioCodec: String? = null,
     val make: String?,
     val model: String?,
     @SerializedName("lens_model") val lensModel: String?,
@@ -195,6 +209,10 @@ data class GeoPhotoItem(
     @SerializedName("file_size") val fileSize: Long,
     @SerializedName("modified_ts") val modifiedTs: Long,
     val path: String,
+    @SerializedName("media_type") val mediaType: String = "image",
+    @SerializedName("duration_ms") val durationMs: Long? = null,
+    val width: Int? = null,
+    val height: Int? = null,
     val latitude: Double,
     val longitude: Double
 )
@@ -335,7 +353,11 @@ data class LocalPhotoItem(
     val fileName: String, // 文件名
     val fileSize: Long, // 文件大小（字节）
     val modifiedTs: Long, // 修改时间（秒）
-    val contentUri: String // content:// 本地访问地址
+    val contentUri: String, // content:// 本地访问地址
+    val mediaType: String, // 媒体类型（image/video）
+    val durationMs: Long? = null, // 视频时长（毫秒）
+    val width: Int? = null, // 媒体宽度
+    val height: Int? = null // 媒体高度
 )
 
 /**
@@ -351,6 +373,10 @@ data class UnifiedPhotoItem(
     val cloudPath: String?, // 云端 path（用于预览/原图接口）
     val cloudPhotoId: Long?, // 云端照片 ID（调试/追踪）
     val cloudGlobalIndex: Long?, // 云端全局序号（0=最新，用于滑块精确回推位置）
+    val mediaType: String, // 媒体类型（image/video）
+    val durationMs: Long? = null, // 视频时长（毫秒）
+    val width: Int? = null, // 媒体宽度
+    val height: Int? = null, // 媒体高度
     val syncStatus: SyncStatus // 同步状态三态
 )
 

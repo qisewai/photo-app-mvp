@@ -53,6 +53,8 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
@@ -119,6 +121,7 @@ import com.example.photoapp.data.model.SyncStatus
 import com.example.photoapp.data.model.UnifiedTimelineDaySlot
 import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.ui.GroupMode
+import com.example.photoapp.ui.MediaFilter
 import com.example.photoapp.ui.PhotoViewModel
 import com.example.photoapp.ui.components.ActionButton
 import com.example.photoapp.ui.components.EmptyState
@@ -165,7 +168,10 @@ private const val LocalThumbOversampleFactor = 1.35f
  */
 private fun buildPhotoReadPermissions(): Array<String> {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
     } else {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -282,11 +288,17 @@ fun ModernPhotoScreen(
     var viewerSessionToken by remember { mutableIntStateOf(0) }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
 
-    val wallEntries = remember(state.galleryPhotos, state.groupMode, state.unifiedTimelineDays) {
+    val filteredGalleryPhotos = remember(state.galleryPhotos, state.mediaFilter) {
+        filterPhotosByMedia(state.galleryPhotos, state.mediaFilter)
+    }
+    val timelineDaysForWall = remember(state.mediaFilter, state.unifiedTimelineDays) {
+        if (state.mediaFilter == MediaFilter.ALL) state.unifiedTimelineDays else emptyList()
+    }
+    val wallEntries = remember(filteredGalleryPhotos, state.groupMode, timelineDaysForWall) {
         buildWallEntries(
-            photos = state.galleryPhotos,
+            photos = filteredGalleryPhotos,
             mode = state.groupMode,
-            timelineDays = state.unifiedTimelineDays
+            timelineDays = timelineDaysForWall
         )
     }
     // 照片墙全局槽位映射：`xx/xxx` 使用该映射，避免受详情子列表长度影响而抖动。
@@ -397,12 +409,14 @@ fun ModernPhotoScreen(
                         viewerPhotoId = photoUid
                     },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
+                    onMediaFilterChange = { filter -> viewModel.changeMediaFilter(filter) },
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
                     onSeekDay = { day -> viewModel.seekToDay(day) },
                     onVisibleCloudRangeChange = { start, end ->
                         viewModel.ensureCloudWindowForRange(startIndex = start, endIndex = end)
-                    }
+                    },
+                    mediaFilter = state.mediaFilter
                 )
             }
 
@@ -460,7 +474,7 @@ fun ModernPhotoScreen(
         }
     }
 
-    val viewerPhotos = if (viewerFromAlbum) state.albumPhotos else state.galleryPhotos
+    val viewerPhotos = if (viewerFromAlbum) state.albumPhotos else filteredGalleryPhotos
     if (
         viewerPhotoId != null &&
         viewerPhotos.isNotEmpty() &&
@@ -598,10 +612,12 @@ private fun GalleryTabContent(
     paddingValues: PaddingValues,
     onPhotoClick: (String, Rect?) -> Unit,
     onGroupModeChange: (GroupMode) -> Unit,
+    onMediaFilterChange: (MediaFilter) -> Unit,
     onScanDefault: () -> Unit,
     onPullRefresh: () -> Unit,
     onSeekDay: (String) -> Unit,
-    onVisibleCloudRangeChange: (Long, Long) -> Unit
+    onVisibleCloudRangeChange: (Long, Long) -> Unit,
+    mediaFilter: MediaFilter
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
@@ -619,8 +635,8 @@ private fun GalleryTabContent(
     // 最近一次已上报的可见云端索引区间，用于抑制小幅抖动回调。
     var lastDispatchedCloudRange by remember { mutableStateOf<LongRange?>(null) }
     // 日期时间轴：基于“本地+云端按天索引”建立，按日期等距映射。
-    val timelineIndex = remember(state.unifiedTimelineDays) {
-        buildContinuousDayTimelineIndex(state.unifiedTimelineDays)
+    val timelineIndex = remember(entries) {
+        buildTimelineIndexFromEntries(entries)
     }
     val currentVisibleDayKey by remember(entries, gridState) {
         derivedStateOf {
@@ -767,6 +783,14 @@ private fun GalleryTabContent(
                     }
                 }
             }
+
+            MediaFilterSegment(
+                currentFilter = mediaFilter,
+                onFilterChange = onMediaFilterChange,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+            )
 
             GroupModeSegment(
                 currentMode = state.groupMode,
@@ -1573,6 +1597,7 @@ private fun GalleryPhotoCell(
         (measuredCellMaxEdgePx * LocalThumbOversampleFactor).roundToInt()
     )
     val localUri = photo.localUri
+    val isVideo = isVideoMedia(photo.mediaType)
     val cloudModelData = photo.cloudPath?.let { path ->
         ApiConfig.buildPreviewUrl(path = path, size = "thumb", token = adminToken)
     }
@@ -1745,6 +1770,19 @@ private fun GalleryPhotoCell(
                     .align(Alignment.TopEnd)
                     .padding(4.dp)
             )
+            if (isVideo) {
+                VideoTypeBadge(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(4.dp)
+                )
+                VideoDurationBadge(
+                    durationMs = photo.durationMs,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                )
+            }
         }
     }
 }
@@ -1937,11 +1975,103 @@ private fun SyncStatusBadge(
     }
 }
 
+@Composable
+private fun VideoTypeBadge(
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = Color(0xCC111A24)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = "视频",
+                tint = Color.White,
+                modifier = Modifier.size(11.dp)
+            )
+            Text(
+                text = "视频",
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall
+            )
+        }
+    }
+}
+
+@Composable
+private fun VideoDurationBadge(
+    durationMs: Long?,
+    modifier: Modifier = Modifier
+) {
+    val label = durationMs?.takeIf { it > 0L }?.let { formatVideoDuration(it) } ?: return
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = Color(0xCC111A24)
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
+    }
+}
+
 // 图库内容状态
 private enum class GalleryContentState {
     Loading,
     Empty,
     Content
+}
+
+@Composable
+private fun MediaFilterSegment(
+    currentFilter: MediaFilter,
+    onFilterChange: (MediaFilter) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val segmentBackground = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f)
+    val selectedBackground = MaterialTheme.colorScheme.surface
+    val textColor = MaterialTheme.colorScheme.onSurface
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = segmentBackground
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            SegmentButton(
+                text = "全部",
+                selected = currentFilter == MediaFilter.ALL,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(MediaFilter.ALL) }
+            )
+            SegmentButton(
+                text = "图片",
+                selected = currentFilter == MediaFilter.IMAGE,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(MediaFilter.IMAGE) }
+            )
+            SegmentButton(
+                text = "视频",
+                selected = currentFilter == MediaFilter.VIDEO,
+                selectedColor = selectedBackground,
+                textColor = textColor,
+                onClick = { onFilterChange(MediaFilter.VIDEO) }
+            )
+        }
+    }
 }
 
 @Composable
@@ -2184,6 +2314,39 @@ private fun buildContinuousDayTimelineIndex(
     val nonEmptySlots = slots.filter { it.totalCount > 0 }
     if (nonEmptySlots.isEmpty()) return null
     val dayKeysDesc = nonEmptySlots.map { it.day }
+    val dayIndexByKey = LinkedHashMap<String, Int>(dayKeysDesc.size)
+    dayKeysDesc.forEachIndexed { index, day ->
+        dayIndexByKey.putIfAbsent(day, index)
+    }
+    return ContinuousDayTimelineIndex(
+        dayKeysDesc = dayKeysDesc,
+        dayIndexByKey = dayIndexByKey
+    )
+}
+
+/**
+ * 基于当前墙面条目构建滑块日期索引：
+ * - 全部模式：可覆盖占位日期；
+ * - 图片/视频筛选：使用筛选后真实媒体日期。
+ */
+private fun buildTimelineIndexFromEntries(
+    entries: List<WallEntry>
+): ContinuousDayTimelineIndex? {
+    if (entries.isEmpty()) return null
+    val daySet = linkedSetOf<String>()
+    entries.forEach { entry ->
+        when (entry) {
+            is WallPhoto -> daySet.add(groupKey(entry.photo.modifiedTs, GroupMode.DAY))
+            is WallPlaceholder -> daySet.add(entry.dayKey)
+            else -> Unit
+        }
+    }
+    if (daySet.isEmpty()) return null
+    val dayKeysDesc = daySet
+        .filter { it.isNotBlank() }
+        .distinct()
+        .sortedDescending()
+    if (dayKeysDesc.isEmpty()) return null
     val dayIndexByKey = LinkedHashMap<String, Int>(dayKeysDesc.size)
     dayKeysDesc.forEachIndexed { index, day ->
         dayIndexByKey.putIfAbsent(day, index)
@@ -2580,4 +2743,31 @@ private fun buildScrubberBubbleLabel(dayKey: String): String {
     if (dayKey.isBlank()) return "未知日期"
     val day = parseDayKey(dayKey) ?: return dayKey
     return day.format(DateTimeFormatter.ofPattern("yyyy年M月d日 EEEE", Locale.SIMPLIFIED_CHINESE))
+}
+
+private fun filterPhotosByMedia(
+    photos: List<UnifiedPhotoItem>,
+    filter: MediaFilter
+): List<UnifiedPhotoItem> {
+    return when (filter) {
+        MediaFilter.ALL -> photos
+        MediaFilter.IMAGE -> photos.filter { !isVideoMedia(it.mediaType) }
+        MediaFilter.VIDEO -> photos.filter { isVideoMedia(it.mediaType) }
+    }
+}
+
+private fun isVideoMedia(mediaType: String?): Boolean {
+    return mediaType.equals("video", ignoreCase = true)
+}
+
+private fun formatVideoDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0) {
+        String.format("%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format("%02d:%02d", minutes, seconds)
+    }
 }

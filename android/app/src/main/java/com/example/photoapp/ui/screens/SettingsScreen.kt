@@ -849,7 +849,7 @@ private fun BackupSection(
                                             maxLines = 1
                                         )
                                         Text(
-                                            text = "${bucket.photoCount} 张，最近 ${formatTimestamp(bucket.latestModifiedTs)}",
+                                            text = "${bucket.photoCount} 项，最近 ${formatTimestamp(bucket.latestModifiedTs)}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.outline
                                         )
@@ -894,7 +894,10 @@ private fun LogoutButton(
 
 private fun photoPermissionArray(): Array<String> {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        arrayOf(
+            Manifest.permission.READ_MEDIA_IMAGES,
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
     } else {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -902,10 +905,8 @@ private fun photoPermissionArray(): Array<String> {
 
 private fun hasPhotoReadPermission(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_MEDIA_IMAGES
-        ) == PackageManager.PERMISSION_GRANTED
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
     } else {
         ContextCompat.checkSelfPermission(
             context,

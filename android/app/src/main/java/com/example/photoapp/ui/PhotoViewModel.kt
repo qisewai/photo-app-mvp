@@ -43,6 +43,15 @@ enum class GroupMode(val label: String) {
 }
 
 /**
+ * 媒体筛选模式
+ */
+enum class MediaFilter(val label: String) {
+    ALL("全部"),
+    IMAGE("图片"),
+    VIDEO("视频")
+}
+
+/**
  * 照片 UI 状态
  */
 data class PhotoUiState(
@@ -71,6 +80,7 @@ data class PhotoUiState(
     val timelineSeekTargetDay: String? = null, // 当前滑块定位目标日期
     val pendingSeekCloudPhotoId: Long? = null, // 待定位的云端照片 ID（用于跳转后精确滚到目标图）
     val groupMode: GroupMode = GroupMode.DAY,
+    val mediaFilter: MediaFilter = MediaFilter.ALL,
     // 相册（按文件夹）浏览状态
     val albumLoading: Boolean = false,
     val albumLoadingMore: Boolean = false,
@@ -198,10 +208,11 @@ class PhotoViewModel(
     // ==================== 照片浏览 ====================
 
     fun changeGroupMode(mode: GroupMode) {
-        uiState = uiState.copy(
-            groupMode = mode,
-            message = "分组方式已切换为：${mode.label}"
-        )
+        uiState = uiState.copy(groupMode = mode)
+    }
+
+    fun changeMediaFilter(filter: MediaFilter) {
+        uiState = uiState.copy(mediaFilter = filter)
     }
 
     fun refresh() {
@@ -579,7 +590,11 @@ class PhotoViewModel(
                                     fileName = item.fileName,
                                     fileSize = item.fileSize,
                                     modifiedTs = item.modifiedTs,
-                                    path = item.path
+                                    path = item.path,
+                                    mediaType = item.mediaType,
+                                    durationMs = item.durationMs,
+                                    width = item.width,
+                                    height = item.height
                                 )
                             )
                         }
@@ -1128,7 +1143,7 @@ class PhotoViewModel(
                     val response = result.data
                     uiState = uiState.copy(
                         loading = false,
-                        message = "扫描完成: 文件 ${response.scannedFiles}，图片 ${response.imageFiles}"
+                        message = "扫描完成: 文件 ${response.scannedFiles}，媒体 ${response.mediaFiles}"
                     )
                     refresh()
                 }
@@ -1356,7 +1371,7 @@ class PhotoViewModel(
         if (!hasPhotoReadPermission(app)) {
             uiState = uiState.copy(
                 backupBuckets = emptyList(),
-                message = "未授予照片读取权限，无法读取手机相册目录"
+                message = "未授予媒体读取权限，无法读取手机相册目录"
             )
             return
         }
@@ -1413,7 +1428,7 @@ class PhotoViewModel(
             return
         }
         if (!hasPhotoReadPermission(app)) {
-            uiState = uiState.copy(message = "请先授予照片读取权限")
+            uiState = uiState.copy(message = "请先授予媒体读取权限")
             return
         }
         if (uiState.selectedBackupBucketIds.isEmpty()) {
@@ -1545,50 +1560,94 @@ class PhotoViewModel(
 
     private suspend fun ensurePeriodicBackupRegistration() {
         val app = getApplication<Application>()
+        // 备份链路支持图片+视频，因此只要任一媒体读取权限可用即可启用。
         val shouldEnable = uiState.isLoggedIn && uiState.autoBackupEnabled && hasPhotoReadPermission(app)
         BackupScheduler.setPeriodicBackupEnabled(app, shouldEnable)
         refreshBackupRunningState()
     }
 
     private suspend fun queryLocalBuckets(): List<BackupBucketItem> = withContext(Dispatchers.IO) {
-        val resolver = getApplication<Application>().contentResolver
-        val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_MODIFIED
-        )
-        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
+        val app = getApplication<Application>()
+        val resolver = app.contentResolver
+        val canReadImages = hasImageReadPermission(app)
+        val canReadVideos = hasVideoReadPermission(app)
+        if (!canReadImages && !canReadVideos) {
+            return@withContext emptyList()
+        }
+
+        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
 
         data class BucketAcc(
             val bucketId: String, // bucket id
             val bucketName: String, // bucket 名称
-            var photoCount: Int, // 计数
+            var photoCount: Int, // 媒体计数（图片+视频）
             var latestTs: Long // 最近修改时间
         )
 
         val map = LinkedHashMap<String, BucketAcc>()
-        resolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
-            val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
-            val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
 
-            while (cursor.moveToNext()) {
-                val bucketId = cursor.getString(idIndex) ?: continue
-                val bucketName = cursor.getString(nameIndex)?.ifBlank { "未命名相册" } ?: "未命名相册"
-                val modifiedTs = cursor.getLong(modifiedIndex)
+        if (canReadImages) {
+            val imageUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val imageProjection = arrayOf(
+                MediaStore.Images.Media.BUCKET_ID,
+                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+                MediaStore.Images.Media.DATE_MODIFIED
+            )
+            resolver.query(imageUri, imageProjection, null, null, sortOrder)?.use { cursor ->
+                val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
+                val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+                val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
 
-                val acc = map.getOrPut(bucketId) {
-                    BucketAcc(
-                        bucketId = bucketId,
-                        bucketName = bucketName,
-                        photoCount = 0,
-                        latestTs = modifiedTs
-                    )
+                while (cursor.moveToNext()) {
+                    val bucketId = cursor.getString(idIndex) ?: continue
+                    val bucketName = cursor.getString(nameIndex)?.ifBlank { "未命名相册" } ?: "未命名相册"
+                    val modifiedTs = cursor.getLong(modifiedIndex)
+
+                    val acc = map.getOrPut(bucketId) {
+                        BucketAcc(
+                            bucketId = bucketId,
+                            bucketName = bucketName,
+                            photoCount = 0,
+                            latestTs = modifiedTs
+                        )
+                    }
+                    acc.photoCount += 1
+                    if (modifiedTs > acc.latestTs) {
+                        acc.latestTs = modifiedTs
+                    }
                 }
-                acc.photoCount += 1
-                if (modifiedTs > acc.latestTs) {
-                    acc.latestTs = modifiedTs
+            }
+        }
+
+        if (canReadVideos) {
+            val videoUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            val videoProjection = arrayOf(
+                MediaStore.Video.Media.BUCKET_ID,
+                MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+                MediaStore.Video.Media.DATE_MODIFIED
+            )
+            resolver.query(videoUri, videoProjection, null, null, sortOrder)?.use { cursor ->
+                val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
+                val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+                val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+
+                while (cursor.moveToNext()) {
+                    val bucketId = cursor.getString(idIndex) ?: continue
+                    val bucketName = cursor.getString(nameIndex)?.ifBlank { "未命名相册" } ?: "未命名相册"
+                    val modifiedTs = cursor.getLong(modifiedIndex)
+
+                    val acc = map.getOrPut(bucketId) {
+                        BucketAcc(
+                            bucketId = bucketId,
+                            bucketName = bucketName,
+                            photoCount = 0,
+                            latestTs = modifiedTs
+                        )
+                    }
+                    acc.photoCount += 1
+                    if (modifiedTs > acc.latestTs) {
+                        acc.latestTs = modifiedTs
+                    }
                 }
             }
         }
@@ -1611,9 +1670,35 @@ class PhotoViewModel(
 
     private fun hasPhotoReadPermission(application: Application): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Android 13+ 图片/视频权限分离：任一权限可读取对应媒体。
+            hasImageReadPermission(application) || hasVideoReadPermission(application)
+        } else {
+            ContextCompat.checkSelfPermission(
+                application,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasImageReadPermission(application: Application): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 application,
                 Manifest.permission.READ_MEDIA_IMAGES
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(
+                application,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasVideoReadPermission(application: Application): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                application,
+                Manifest.permission.READ_MEDIA_VIDEO
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             ContextCompat.checkSelfPermission(
@@ -1646,7 +1731,11 @@ class PhotoViewModel(
                 fileName = item.fileName,
                 fileSize = item.fileSize,
                 modifiedTs = item.modifiedTs,
-                path = item.path
+                path = item.path,
+                mediaType = item.mediaType,
+                durationMs = item.durationMs,
+                width = item.width,
+                height = item.height
             )
         }
         appendCloudPhotos(photoItems)
@@ -1827,7 +1916,7 @@ class PhotoViewModel(
     private fun mapAlbumPhotoToUnified(photo: PhotoItem): UnifiedPhotoItem {
         return UnifiedPhotoItem(
             uid = "album-cloud-${photo.id}",
-            matchKey = buildMatchKey(photo.fileName, photo.fileSize, photo.modifiedTs),
+            matchKey = buildMatchKey(photo.mediaType, photo.fileName, photo.fileSize, photo.modifiedTs),
             fileName = photo.fileName,
             fileSize = photo.fileSize,
             modifiedTs = photo.modifiedTs,
@@ -1835,6 +1924,10 @@ class PhotoViewModel(
             cloudPath = photo.path,
             cloudPhotoId = photo.id,
             cloudGlobalIndex = null,
+            mediaType = photo.mediaType,
+            durationMs = photo.durationMs,
+            width = photo.width,
+            height = photo.height,
             syncStatus = SyncStatus.CLOUD_ONLY
         )
     }
@@ -1959,12 +2052,18 @@ class PhotoViewModel(
     private fun buildGalleryIndexItems(): List<GalleryIndexItem> {
         val localByKey = LinkedHashMap<String, LocalPhotoItem>()
         localPhotoCache.forEach { local ->
-            localByKey.putIfAbsent(buildMatchKey(local.fileName, local.fileSize, local.modifiedTs), local)
+            localByKey.putIfAbsent(
+                buildMatchKey(local.mediaType, local.fileName, local.fileSize, local.modifiedTs),
+                local
+            )
         }
 
         val cloudByKey = LinkedHashMap<String, PhotoItem>()
         cloudIndexCache.forEach { cloud ->
-            cloudByKey.putIfAbsent(buildMatchKey(cloud.fileName, cloud.fileSize, cloud.modifiedTs), cloud)
+            cloudByKey.putIfAbsent(
+                buildMatchKey(cloud.mediaType, cloud.fileName, cloud.fileSize, cloud.modifiedTs),
+                cloud
+            )
         }
 
         val allKeys = LinkedHashSet<String>()
@@ -2008,60 +2107,127 @@ class PhotoViewModel(
     private suspend fun queryLocalGalleryPhotos(maxCount: Int = Int.MAX_VALUE): List<LocalPhotoItem> =
         withContext(Dispatchers.IO) {
             val app = getApplication<Application>()
-            if (!hasPhotoReadPermission(app)) {
+            val canReadImages = hasImageReadPermission(app)
+            val canReadVideos = hasVideoReadPermission(app)
+            if (!canReadImages && !canReadVideos) {
                 return@withContext emptyList()
             }
 
             val resolver = app.contentResolver
-            val uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val projection = arrayOf(
-                MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.DISPLAY_NAME,
-                MediaStore.Images.Media.DATE_MODIFIED,
-                MediaStore.Images.Media.SIZE
-            )
-            val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
-
             val out = mutableListOf<LocalPhotoItem>()
-            resolver.query(uri, projection, null, null, sortOrder)?.use { cursor ->
-                val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-                val modifiedIndex =
-                    cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
-                val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+            val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
 
-                while (cursor.moveToNext() && out.size < maxCount) {
-                    val localId = cursor.getLong(idIndex)
-                    val fileName = cursor.getString(nameIndex).orEmpty()
-                    val modifiedTs = cursor.getLong(modifiedIndex)
-                    val fileSize = cursor.getLong(sizeIndex)
-                    if (fileName.isBlank() || fileSize <= 0L) continue
+            if (canReadImages) {
+                val imageUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val imageProjection = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.DATE_MODIFIED,
+                    MediaStore.Images.Media.SIZE,
+                    MediaStore.MediaColumns.WIDTH,
+                    MediaStore.MediaColumns.HEIGHT
+                )
+                resolver.query(imageUri, imageProjection, null, null, sortOrder)?.use { cursor ->
+                    val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+                    val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                    val widthIndex = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+                    val heightIndex = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
 
-                    val contentUri = ContentUris.withAppendedId(uri, localId).toString()
-                    out.add(
-                        LocalPhotoItem(
-                            localId = localId,
-                            fileName = fileName,
-                            fileSize = fileSize,
-                            modifiedTs = modifiedTs,
-                            contentUri = contentUri
+                    while (cursor.moveToNext()) {
+                        val localId = cursor.getLong(idIndex)
+                        val fileName = cursor.getString(nameIndex).orEmpty()
+                        val modifiedTs = cursor.getLong(modifiedIndex)
+                        val fileSize = cursor.getLong(sizeIndex)
+                        if (fileName.isBlank() || fileSize <= 0L) continue
+
+                        val contentUri = ContentUris.withAppendedId(imageUri, localId).toString()
+                        out.add(
+                            LocalPhotoItem(
+                                localId = localId,
+                                fileName = fileName,
+                                fileSize = fileSize,
+                                modifiedTs = modifiedTs,
+                                contentUri = contentUri,
+                                mediaType = "image",
+                                durationMs = null,
+                                width = if (widthIndex >= 0 && !cursor.isNull(widthIndex)) cursor.getInt(widthIndex) else null,
+                                height = if (heightIndex >= 0 && !cursor.isNull(heightIndex)) cursor.getInt(heightIndex) else null
+                            )
                         )
-                    )
+                    }
                 }
             }
-            out
+
+            if (canReadVideos) {
+                val videoUri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                val videoProjection = arrayOf(
+                    MediaStore.Video.Media._ID,
+                    MediaStore.Video.Media.DISPLAY_NAME,
+                    MediaStore.Video.Media.DATE_MODIFIED,
+                    MediaStore.Video.Media.SIZE,
+                    MediaStore.Video.Media.DURATION,
+                    MediaStore.MediaColumns.WIDTH,
+                    MediaStore.MediaColumns.HEIGHT
+                )
+                resolver.query(videoUri, videoProjection, null, null, sortOrder)?.use { cursor ->
+                    val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                    val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                    val modifiedIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+                    val sizeIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+                    val durationIndex = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                    val widthIndex = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+                    val heightIndex = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+
+                    while (cursor.moveToNext()) {
+                        val localId = cursor.getLong(idIndex)
+                        val fileName = cursor.getString(nameIndex).orEmpty()
+                        val modifiedTs = cursor.getLong(modifiedIndex)
+                        val fileSize = cursor.getLong(sizeIndex)
+                        if (fileName.isBlank() || fileSize <= 0L) continue
+
+                        val contentUri = ContentUris.withAppendedId(videoUri, localId).toString()
+                        out.add(
+                            LocalPhotoItem(
+                                localId = localId,
+                                fileName = fileName,
+                                fileSize = fileSize,
+                                modifiedTs = modifiedTs,
+                                contentUri = contentUri,
+                                mediaType = "video",
+                                durationMs = if (durationIndex >= 0 && !cursor.isNull(durationIndex)) cursor.getLong(durationIndex) else null,
+                                width = if (widthIndex >= 0 && !cursor.isNull(widthIndex)) cursor.getInt(widthIndex) else null,
+                                height = if (heightIndex >= 0 && !cursor.isNull(heightIndex)) cursor.getInt(heightIndex) else null
+                            )
+                        )
+                    }
+                }
+            }
+
+            out.sortedWith(
+                compareByDescending<LocalPhotoItem> { it.modifiedTs }
+                    .thenBy { it.mediaType }
+                    .thenBy { it.localId }
+            ).take(maxCount)
         }
 
     private fun buildUnifiedGalleryPhotos(): List<UnifiedPhotoItem> {
         val localByKey = LinkedHashMap<String, LocalPhotoItem>()
         localPhotoCache.forEach { local ->
-            localByKey.putIfAbsent(buildMatchKey(local.fileName, local.fileSize, local.modifiedTs), local)
+            localByKey.putIfAbsent(
+                buildMatchKey(local.mediaType, local.fileName, local.fileSize, local.modifiedTs),
+                local
+            )
         }
 
         // 当前已加载云端窗口：仅使用窗口数据渲染照片墙，避免“索引层”直接污染列表状态。
         val cloudByKey = LinkedHashMap<String, PhotoItem>()
         cloudPhotoCache.forEach { cloud ->
-            cloudByKey.putIfAbsent(buildMatchKey(cloud.fileName, cloud.fileSize, cloud.modifiedTs), cloud)
+            cloudByKey.putIfAbsent(
+                buildMatchKey(cloud.mediaType, cloud.fileName, cloud.fileSize, cloud.modifiedTs),
+                cloud
+            )
         }
 
         val allKeys = LinkedHashSet<String>()
@@ -2082,6 +2248,10 @@ class PhotoViewModel(
                     cloudPath = cloudVisible.path,
                     cloudPhotoId = cloudVisible.id,
                     cloudGlobalIndex = cloudGlobalIndexById[cloudVisible.id],
+                    mediaType = cloudVisible.mediaType.ifBlank { local.mediaType },
+                    durationMs = cloudVisible.durationMs ?: local.durationMs,
+                    width = cloudVisible.width ?: local.width,
+                    height = cloudVisible.height ?: local.height,
                     syncStatus = SyncStatus.BOTH
                 )
 
@@ -2095,6 +2265,10 @@ class PhotoViewModel(
                     cloudPath = null,
                     cloudPhotoId = null,
                     cloudGlobalIndex = null,
+                    mediaType = local.mediaType,
+                    durationMs = local.durationMs,
+                    width = local.width,
+                    height = local.height,
                     syncStatus = SyncStatus.LOCAL_ONLY
                 )
 
@@ -2108,6 +2282,10 @@ class PhotoViewModel(
                     cloudPath = cloudVisible.path,
                     cloudPhotoId = cloudVisible.id,
                     cloudGlobalIndex = cloudGlobalIndexById[cloudVisible.id],
+                    mediaType = cloudVisible.mediaType,
+                    durationMs = cloudVisible.durationMs,
+                    width = cloudVisible.width,
+                    height = cloudVisible.height,
                     syncStatus = SyncStatus.CLOUD_ONLY
                 )
 
@@ -2120,10 +2298,11 @@ class PhotoViewModel(
         )
     }
 
-    private fun buildMatchKey(fileName: String, fileSize: Long, modifiedTs: Long): String {
+    private fun buildMatchKey(mediaType: String, fileName: String, fileSize: Long, modifiedTs: Long): String {
         val normalizedName = fileName.trim().lowercase()
+        val normalizedMediaType = mediaType.trim().lowercase().ifBlank { "image" }
         val normalizedTs = if (modifiedTs > 10_000_000_000L) modifiedTs / 1000 else modifiedTs
-        return "$normalizedName|$fileSize|$normalizedTs"
+        return "$normalizedMediaType|$normalizedName|$fileSize|$normalizedTs"
     }
 
     private fun requireAuthToken(): String? {

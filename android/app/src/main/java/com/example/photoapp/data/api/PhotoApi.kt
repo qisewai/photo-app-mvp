@@ -125,7 +125,7 @@ interface PhotoApi {
     /**
      * 列出照片（管理员）
      */
-    @GET("api/v1/admin/photos")
+    @GET("api/v1/admin/media")
     suspend fun adminListPhotos(
         @Header("Authorization") auth: String,
         @Query("page") page: Int = 1,
@@ -138,7 +138,7 @@ interface PhotoApi {
     /**
      * 列出照片轻量索引（管理员）
      */
-    @GET("api/v1/admin/photos-index")
+    @GET("api/v1/admin/media-index")
     suspend fun adminListPhotosIndex(
         @Header("Authorization") auth: String,
         @Query("page") page: Int = 1,
@@ -148,7 +148,7 @@ interface PhotoApi {
     /**
      * 获取照片时间轴（按天）
      */
-    @GET("api/v1/admin/photos-timeline")
+    @GET("api/v1/admin/media-timeline")
     suspend fun adminPhotosTimeline(
         @Header("Authorization") auth: String,
         @Query("mode") mode: String = "day"
@@ -157,7 +157,7 @@ interface PhotoApi {
     /**
      * 获取轻量按天索引（管理员）
      */
-    @GET("api/v1/admin/photos-day-index")
+    @GET("api/v1/admin/media-day-index")
     suspend fun adminPhotosDayIndex(
         @Header("Authorization") auth: String
     ): Response<PhotoDayIndexResponse>
@@ -165,7 +165,7 @@ interface PhotoApi {
     /**
      * 按全局索引窗口加载云端照片（管理员）
      */
-    @GET("api/v1/admin/photos-window")
+    @GET("api/v1/admin/media-window")
     suspend fun adminPhotosWindow(
         @Header("Authorization") auth: String,
         @Query("start") start: Int,
@@ -195,7 +195,7 @@ interface PhotoApi {
     /**
      * 获取地图照片点位
      */
-    @GET("api/v1/admin/photos-map")
+    @GET("api/v1/admin/media-map")
     suspend fun mapPhotos(
         @Header("Authorization") auth: String,
         @Query("min_lng") minLng: Double,
@@ -230,7 +230,7 @@ interface PhotoApi {
     /**
      * 获取照片文件元信息（EXIF）
      */
-    @GET("api/v1/admin/photo-meta")
+    @GET("api/v1/admin/media-meta")
     suspend fun adminPhotoMeta(
         @Header("Authorization") auth: String,
         @Query("path") path: String,
