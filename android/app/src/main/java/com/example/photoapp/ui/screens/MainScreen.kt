@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -94,6 +95,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -173,6 +175,10 @@ private const val LocalThumbCacheMaxKb = 24 * 1024 // 24MB
 private const val ThumbLogTag = "GalleryThumb"
 private const val ThumbNetworkResumeDelayMs = 160L
 private const val LocalThumbOversampleFactor = 1.35f
+private const val GalleryDefaultColumns = 3
+private const val GalleryMinColumns = 1
+private const val GalleryMaxColumns = 5
+private const val GalleryPinchTriggerRatio = 0.12f
 
 /**
  * 构建读取本地照片所需权限列表（按 Android 版本区分）。
@@ -301,6 +307,8 @@ fun ModernPhotoScreen(
     // 每次打开详情递增，用于强制重建详情组件，避免内部状态残留。
     var viewerSessionToken by remember { mutableIntStateOf(0) }
     var bottomTab by rememberSaveable { mutableStateOf(BottomTab.Gallery) }
+    // 照片墙列数：默认 3，支持双指缩放在 1~5 之间切换。
+    var galleryColumnCount by rememberSaveable { mutableIntStateOf(GalleryDefaultColumns) }
 
     val filteredGalleryPhotos = remember(state.galleryPhotos, state.mediaFilter) {
         filterPhotosByMedia(state.galleryPhotos, state.mediaFilter)
@@ -432,6 +440,10 @@ fun ModernPhotoScreen(
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
                     onSeekDay = { day -> viewModel.seekToDay(day) },
+                    galleryColumnCount = galleryColumnCount,
+                    onGalleryColumnCountChange = { next ->
+                        galleryColumnCount = next.coerceIn(GalleryMinColumns, GalleryMaxColumns)
+                    },
                     onVisibleCloudRangeChange = { start, end ->
                         viewModel.ensureCloudWindowForRange(startIndex = start, endIndex = end)
                     }
@@ -705,6 +717,8 @@ private fun GalleryTabContent(
     onScanDefault: () -> Unit,
     onPullRefresh: () -> Unit,
     onSeekDay: (String) -> Unit,
+    galleryColumnCount: Int,
+    onGalleryColumnCountChange: (Int) -> Unit,
     onVisibleCloudRangeChange: (Long, Long) -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
@@ -862,6 +876,8 @@ private fun GalleryTabContent(
                         GalleryGrid(
                             entries = entries,
                             gridState = gridState,
+                            columnCount = galleryColumnCount,
+                            onColumnCountChange = onGalleryColumnCountChange,
                             loadingMore = state.loadingMore,
                             hasMore = state.hasMore,
                             adminToken = state.authToken,
@@ -1559,16 +1575,64 @@ private fun FeaturePlaceholder(
 private fun GalleryGrid(
     entries: List<WallEntry>,
     gridState: LazyGridState,
+    columnCount: Int,
+    onColumnCountChange: (Int) -> Unit,
     loadingMore: Boolean,
     hasMore: Boolean,
     adminToken: String?,
     isScrolling: Boolean,
     onPhotoClick: (String, Rect?) -> Unit
 ) {
+    // 双指缩放控制列数：张开 -> 列数减 1（更大图），捏合 -> 列数加 1（更多图）。
+    val pinchModifier = Modifier.pointerInput(columnCount) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            var lastDistance: Float? = null
+            var scaleAccumulator = 1f
+
+            while (true) {
+                val event = awaitPointerEvent()
+                val pressed = event.changes.filter { it.pressed }
+                if (pressed.isEmpty()) break
+
+                if (pressed.size >= 2) {
+                    val first = pressed[0].position
+                    val second = pressed[1].position
+                    val distance = (second - first).getDistance()
+
+                    val last = lastDistance
+                    if (last != null && last > 0.5f && distance > 0.5f) {
+                        val scale = distance / last
+                        scaleAccumulator *= scale
+                        if (scaleAccumulator > 1f + GalleryPinchTriggerRatio) {
+                            onColumnCountChange(columnCount - 1)
+                            scaleAccumulator = 1f
+                        } else if (scaleAccumulator < 1f - GalleryPinchTriggerRatio) {
+                            onColumnCountChange(columnCount + 1)
+                            scaleAccumulator = 1f
+                        }
+                    }
+                    lastDistance = distance
+                    // 仅在双指时消费事件，避免影响单指滚动。
+                    pressed.forEach { change ->
+                        if (change.positionChange() != Offset.Zero) {
+                            change.consume()
+                        }
+                    }
+                } else {
+                    lastDistance = null
+                    scaleAccumulator = 1f
+                }
+            }
+        }
+    }
+
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
+        columns = GridCells.Fixed(columnCount.coerceIn(GalleryMinColumns, GalleryMaxColumns)),
         state = gridState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .then(pinchModifier),
         contentPadding = PaddingValues(
             start = 4.dp,
             end = 4.dp,
@@ -1625,7 +1689,8 @@ private fun GalleryPlaceholderCell() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(118.dp)
+            // 占位格也保持正方形，避免与真实缩略图尺寸不一致。
+            .aspectRatio(1f)
             // 与照片墙背景一致，让占位尽量“隐形”。
             .background(MaterialTheme.colorScheme.background, RoundedCornerShape(2.dp))
     )
@@ -1996,7 +2061,8 @@ private fun GalleryPhotoCell(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(118.dp)
+            // 缩略图无论列数多少都保持 1:1。
+            .aspectRatio(1f)
             .onGloballyPositioned { coordinates ->
                 cellCoordinates = coordinates
                 val edge = max(coordinates.size.width, coordinates.size.height)
