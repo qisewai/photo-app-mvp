@@ -103,6 +103,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
@@ -2005,8 +2006,18 @@ private fun GalleryPhotoCell(
                 }
             }
             .clickable {
-                // 4b: 点击时从保存的 coordinates 获取 boundsInWindow。
-                val bounds = cellCoordinates?.takeIf { it.isAttached }?.boundsInWindow()
+                // 4b: 点击时直接使用 positionInWindow + size 生成起点矩形，确保与缩略图真实尺寸一致。
+                val bounds = cellCoordinates
+                    ?.takeIf { it.isAttached }
+                    ?.let { coords ->
+                        val position = coords.positionInWindow()
+                        Rect(
+                            left = position.x,
+                            top = position.y,
+                            right = position.x + coords.size.width.toFloat(),
+                            bottom = position.y + coords.size.height.toFloat()
+                        )
+                    }
                 onClick(bounds)
             },
         shape = RoundedCornerShape(2.dp),
