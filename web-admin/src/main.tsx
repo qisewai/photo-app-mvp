@@ -25,7 +25,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
           colorPrimary: "#165dff",
           borderRadius: 12,
           fontFamily:
-            '"Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
+            'Inter, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif',
         },
       }}
     >

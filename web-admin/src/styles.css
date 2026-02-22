@@ -1,3 +1,4 @@
+/* ===== 1. Design Tokens ===== */
 :root {
   --bg: radial-gradient(circle at 10% 0%, #dbeafe 0%, #f8fafc 38%, #eff6ff 100%);
   --card-bg: rgba(255, 255, 255, 0.92);
@@ -6,8 +7,42 @@
   --text-sub: #475569;
   --sider-bg: #0b1220;
   --sider-text: #cbd5e1;
+
+  /* Primary variants */
+  --primary: #165dff;
+  --primary-light: #60a5fa;
+  --primary-dark: #1e40af;
+  --primary-bg: rgba(22, 93, 255, 0.08);
+  --primary-glow: 0 0 0 3px rgba(22, 93, 255, 0.18);
+
+  /* Accent palette */
+  --accent-blue: #3b82f6;
+  --accent-green: #22c55e;
+  --accent-purple: #8b5cf6;
+  --accent-amber: #f59e0b;
+
+  /* Shadow system */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.1);
+  --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.14);
+  --shadow-xl: 0 24px 60px rgba(15, 23, 42, 0.18);
+
+  /* Radius */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+
+  /* Transitions */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --duration-fast: 0.15s;
+  --duration-normal: 0.25s;
+  --duration-slow: 0.4s;
 }
 
+/* ===== 2. Base / Typography ===== */
 * {
   box-sizing: border-box;
 }
@@ -17,22 +52,88 @@ body {
   min-height: 100vh;
   color: var(--text-main);
   background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
+h1, h2, h3, h4, h5, h6,
+.ant-typography h1, .ant-typography h2, .ant-typography h3,
+.ant-typography h4, .ant-typography h5 {
+  letter-spacing: -0.02em;
+}
+
+label, .label {
+  color: var(--text-sub);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* ===== 3. Keyframe Animations ===== */
+@keyframes login-bg-shift {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes login-card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(24px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes fade-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes img-fade-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pulse-spin {
+  0%   { opacity: 0.6; }
+  50%  { opacity: 1; }
+  100% { opacity: 0.6; }
+}
+
+/* ===== 4. Login Page ===== */
 .login-page {
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
+  background: linear-gradient(-45deg, #dbeafe, #eff6ff, #e0e7ff, #f0f9ff);
+  background-size: 300% 300%;
+  animation: login-bg-shift 12s ease infinite;
 }
 
 .login-card {
   width: min(460px, 100%);
-  background: var(--card-bg);
-  backdrop-filter: blur(8px);
-  border: 1px solid var(--card-border);
-  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  box-shadow: var(--shadow-xl);
+  animation: login-card-enter 0.6s var(--ease-out) both;
 }
 
 .login-title {
@@ -43,10 +144,29 @@ body {
   color: var(--text-sub);
 }
 
+.login-card .ant-input-affix-wrapper:focus-within,
+.login-card .ant-input:focus {
+  box-shadow: var(--primary-glow) !important;
+}
+
+.login-card .ant-btn-primary {
+  transition: all var(--duration-normal) var(--ease-out);
+}
+
+.login-card .ant-btn-primary:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(22, 93, 255, 0.35);
+}
+
+/* ===== 5. Admin Shell ===== */
 .admin-loading {
   min-height: 100vh;
   display: grid;
   place-items: center;
+}
+
+.admin-loading .ant-spin {
+  animation: pulse-spin 1.6s ease-in-out infinite;
 }
 
 .admin-error-panel {
@@ -58,14 +178,30 @@ body {
   background: transparent;
 }
 
+/* ===== 6. Sidebar ===== */
 .admin-sider {
   background: var(--sider-bg) !important;
   border-right: 1px solid rgba(148, 163, 184, 0.18);
+  position: relative;
+}
+
+.admin-sider::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 120px;
+  background: radial-gradient(ellipse at 50% 0%, rgba(59, 130, 246, 0.12) 0%, transparent 70%);
+  pointer-events: none;
+  z-index: 1;
 }
 
 .admin-sider .ant-layout-sider-children {
   display: flex;
   flex-direction: column;
+  position: relative;
+  z-index: 2;
 }
 
 .admin-brand {
@@ -82,6 +218,7 @@ body {
 
 .admin-brand .anticon {
   font-size: 18px;
+  color: var(--primary-light);
 }
 
 .admin-menu {
@@ -93,29 +230,49 @@ body {
 
 .admin-menu .ant-menu-item {
   color: var(--sider-text);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
+  transition: all var(--duration-normal) var(--ease-out);
+  position: relative;
 }
 
 .admin-menu .ant-menu-item .anticon {
   color: var(--sider-text);
+  transition: color var(--duration-fast);
 }
 
-.admin-menu .ant-menu-item:hover,
+.admin-menu .ant-menu-item:hover {
+  color: #ffffff !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+.admin-menu .ant-menu-item:hover .anticon {
+  color: #ffffff;
+}
+
 .admin-menu .ant-menu-item-selected {
   color: #ffffff !important;
   background: rgba(37, 99, 235, 0.36) !important;
 }
 
-.admin-main {
-  min-width: 0;
-  background: transparent !important;
+.admin-menu .ant-menu-item-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 60%;
+  border-radius: 0 3px 3px 0;
+  background: var(--primary-light);
 }
 
+/* ===== 7. Topbar ===== */
 .admin-topbar {
   height: auto;
   padding: 14px 18px;
-  background: rgba(255, 255, 255, 0.9) !important;
-  backdrop-filter: blur(10px);
+  background: rgba(255, 255, 255, 0.88) !important;
+  backdrop-filter: blur(12px) saturate(1.3);
+  -webkit-backdrop-filter: blur(12px) saturate(1.3);
   border-bottom: 1px solid var(--card-border);
   display: flex;
   justify-content: space-between;
@@ -127,8 +284,29 @@ body {
   margin: 0 !important;
 }
 
+.admin-topbar .ant-btn,
+.admin-topbar .ant-tag {
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.admin-topbar .ant-btn:hover,
+.admin-topbar .ant-tag:hover {
+  transform: translateY(-1px);
+}
+
+.admin-topbar .ant-tag {
+  border-radius: 999px;
+}
+
+/* ===== 8. Content Area ===== */
 .admin-content {
   padding: 16px;
+  animation: fade-in-up var(--duration-slow) var(--ease-out) both;
+}
+
+.admin-main {
+  min-width: 0;
+  background: transparent !important;
 }
 
 .admin-page-grid {
@@ -136,10 +314,24 @@ body {
   gap: 14px;
 }
 
+/* ===== 9. Page Cards ===== */
 .page-card {
   border: 1px solid var(--card-border);
   background: var(--card-bg);
-  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-md);
+  transition: box-shadow var(--duration-normal) var(--ease-out),
+              border-color var(--duration-normal) var(--ease-out);
+}
+
+.page-card:hover {
+  box-shadow: var(--shadow-lg);
+  border-color: rgba(15, 23, 42, 0.15);
+}
+
+.page-card .ant-divider {
+  font-weight: 600;
 }
 
 .page-row {
@@ -149,26 +341,87 @@ body {
   align-items: center;
 }
 
-.label {
-  color: var(--text-sub);
-  font-size: 13px;
-}
-
+/* ===== 10. Lists ===== */
 .roots-list,
 .scan-jobs-list,
 .users-list {
   margin-bottom: 12px;
   border: 1px solid var(--card-border);
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   background: rgba(255, 255, 255, 0.7);
+  overflow: hidden;
 }
 
 .roots-list .ant-list-item,
 .scan-jobs-list .ant-list-item,
 .users-list .ant-list-item {
   padding: 10px 12px;
+  transition: background var(--duration-fast);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
 }
 
+.roots-list .ant-list-item:last-child,
+.scan-jobs-list .ant-list-item:last-child,
+.users-list .ant-list-item:last-child {
+  border-bottom: none;
+}
+
+.roots-list .ant-list-item:hover,
+.scan-jobs-list .ant-list-item:hover,
+.users-list .ant-list-item:hover {
+  background: rgba(59, 130, 246, 0.04);
+}
+
+/* ===== 11. Form Elements ===== */
+.ant-input:focus,
+.ant-input-affix-wrapper:focus-within,
+.ant-select-focused .ant-select-selector,
+.ant-input-number:focus,
+.ant-input-number-focused {
+  box-shadow: var(--primary-glow) !important;
+}
+
+.ant-input,
+.ant-input-affix-wrapper,
+.ant-select-selector,
+.ant-input-number {
+  border-radius: 8px !important;
+}
+
+/* ===== 12. Buttons ===== */
+.ant-btn {
+  transition: all var(--duration-normal) var(--ease-out);
+}
+
+.ant-btn-primary:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(22, 93, 255, 0.3);
+}
+
+.ant-btn-default:hover {
+  border-color: var(--primary) !important;
+  color: var(--primary) !important;
+  transform: translateY(-1px);
+}
+
+.ant-btn-dangerous:hover,
+.ant-btn-dangerous.ant-btn-primary:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(239, 68, 68, 0.3);
+}
+
+/* ===== 13. Tables ===== */
+.ant-table-thead > tr > th,
+.ant-table-thead > tr > td {
+  font-weight: 600 !important;
+  background: rgba(248, 250, 252, 0.8) !important;
+}
+
+.ant-table-tbody > tr:hover > td {
+  background: rgba(59, 130, 246, 0.04) !important;
+}
+
+/* ===== 14. Scan / Settings ===== */
 .scan-setting-row {
   display: grid;
   gap: 10px;
@@ -190,10 +443,22 @@ body {
   gap: 4px;
 }
 
+/* ===== 15. System Info ===== */
 .system-meta-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}
+
+.system-meta-grid > div {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(248, 250, 252, 0.6);
+  transition: background var(--duration-fast);
+}
+
+.system-meta-grid > div:hover {
+  background: rgba(241, 245, 249, 0.9);
 }
 
 .system-meta-grid .ant-typography {
@@ -204,6 +469,28 @@ body {
   min-width: 140px;
 }
 
+/* System info accent stripes */
+.metric-card-blue {
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(90deg, #3b82f6, #60a5fa) 1;
+}
+
+.metric-card-green {
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(90deg, #22c55e, #4ade80) 1;
+}
+
+.metric-card-purple {
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(90deg, #8b5cf6, #a78bfa) 1;
+}
+
+.metric-card-amber {
+  border-top: 3px solid transparent;
+  border-image: linear-gradient(90deg, #f59e0b, #fbbf24) 1;
+}
+
+/* ===== 16. Users ===== */
 .create-user-row {
   display: grid;
   grid-template-columns: 1fr 1fr auto auto;
@@ -224,6 +511,7 @@ body {
   align-items: center;
 }
 
+/* ===== 17. Gallery ===== */
 .wall-skeleton {
   display: grid;
   gap: 10px;
@@ -250,6 +538,7 @@ body {
   width: 132px;
 }
 
+/* ===== 18. Map ===== */
 .map-page-card .ant-card-body {
   display: grid;
   gap: 10px;
@@ -270,7 +559,7 @@ body {
   position: relative;
   width: 100%;
   height: min(78vh, 980px);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
   border: 1px solid var(--card-border);
 }
@@ -294,12 +583,13 @@ body {
   width: 44px;
   height: 44px;
   border: 2px solid #ffffff;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   padding: 0;
   overflow: hidden;
   background: #f8fafc;
   box-shadow: 0 8px 16px rgba(15, 23, 42, 0.22);
   cursor: pointer;
+  transition: all var(--duration-normal) var(--ease-out);
 }
 
 .map-thumb-marker img {
@@ -310,9 +600,12 @@ body {
 }
 
 .map-thumb-marker:hover {
-  transform: translateY(-1px);
+  transform: translateY(-2px) scale(1.08);
+  border-color: var(--accent-blue);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.28);
 }
 
+/* ===== 19. Photo Wall ===== */
 .photo-wall {
   display: grid;
   gap: 12px;
@@ -324,7 +617,26 @@ body {
   height: min(80vh, 1080px);
   overflow: auto;
   overflow-x: hidden;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.photo-wall-viewport::-webkit-scrollbar {
+  width: 6px;
+}
+
+.photo-wall-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.photo-wall-viewport::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+}
+
+.photo-wall-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
 }
 
 .photo-wall-inner {
@@ -367,21 +679,24 @@ body {
   box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
 }
 
+/* ===== 20. Photo Card ===== */
 .photo-card {
   border: 1px solid var(--card-border);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   overflow: hidden;
   background: #fff;
   cursor: pointer;
-  transition: transform 0.2s ease, box-shadow 0.2s ease;
+  transition: transform var(--duration-normal) var(--ease-out),
+              box-shadow var(--duration-normal) var(--ease-out);
   display: flex;
   flex-direction: column;
   height: 100%;
+  position: relative;
 }
 
 .photo-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16);
+  transform: translateY(-4px) scale(1.01);
+  box-shadow: var(--shadow-lg);
 }
 
 .photo-card-media {
@@ -392,18 +707,48 @@ body {
   position: relative;
 }
 
+.photo-card-media::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0 0;
+  height: 40%;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.18), transparent);
+  opacity: 0;
+  transition: opacity var(--duration-normal) var(--ease-out);
+  pointer-events: none;
+}
+
+.photo-card:hover .photo-card-media::after {
+  opacity: 1;
+}
+
 .photo-card-media img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: transform var(--duration-slow) var(--ease-out);
+}
+
+.photo-card-media img.img-loaded {
+  animation: img-fade-in 0.4s var(--ease-out) both;
+}
+
+.photo-card-media img:not(.img-loaded) {
+  opacity: 0;
+}
+
+.photo-card:hover .photo-card-media img {
+  transform: scale(1.04);
 }
 
 .photo-card-video-badge {
   position: absolute;
   right: 8px;
   bottom: 8px;
-  background: rgba(15, 23, 42, 0.82);
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   color: #f8fafc;
   border-radius: 999px;
   padding: 2px 8px;
@@ -411,6 +756,7 @@ body {
   display: inline-flex;
   gap: 6px;
   align-items: center;
+  z-index: 1;
 }
 
 .photo-card-meta {
@@ -441,7 +787,7 @@ body {
 .photo-empty {
   text-align: center;
   border: 1px dashed #cbd5e1;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   color: var(--text-sub);
   padding: 32px 12px;
 }
@@ -454,6 +800,7 @@ body {
   padding: 8px 0;
 }
 
+/* ===== 21. Date Progress Rail ===== */
 .photo-date-progress {
   position: absolute;
   top: 0;
@@ -472,6 +819,11 @@ body {
   border-radius: 999px;
   background: linear-gradient(180deg, #dbeafe 0%, #bfdbfe 100%);
   cursor: pointer;
+  transition: width var(--duration-fast) var(--ease-out);
+}
+
+.photo-date-rail:hover {
+  width: 8px;
 }
 
 .photo-date-dot {
@@ -484,6 +836,7 @@ body {
   background: #3b82f6;
   transform: translate(-50%, -50%);
   padding: 0;
+  transition: all var(--duration-fast) var(--ease-out);
 }
 
 .photo-date-dot.is-active {
@@ -494,6 +847,7 @@ body {
 
 .photo-date-dot.is-hovered {
   box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.18);
+  transform: translate(-50%, -50%) scale(1.2);
 }
 
 .photo-date-tooltip {
@@ -509,8 +863,12 @@ body {
   pointer-events: none;
 }
 
+/* ===== 22. Photo Viewer ===== */
 .photo-viewer-modal .ant-modal-content {
-  background: rgba(255, 255, 255, 0.97);
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-radius: var(--radius-xl) !important;
 }
 
 .photo-viewer-title {
@@ -522,17 +880,46 @@ body {
 
 .photo-viewer-toolbar {
   margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--card-border);
+}
+
+.photo-viewer-toolbar .ant-btn {
+  transition: all var(--duration-fast) var(--ease-out);
+}
+
+.photo-viewer-toolbar .ant-btn:hover {
+  transform: translateY(-1px);
 }
 
 .photo-viewer-stage {
-  background: #0b1220;
-  border-radius: 12px;
+  background: linear-gradient(145deg, #0b1220 0%, #141e30 50%, #0b1220 100%);
+  border-radius: var(--radius-lg);
   min-height: 72vh;
   overflow: auto;
   display: flex;
   justify-content: center;
   align-items: center;
   padding: 20px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+}
+
+.photo-viewer-stage::-webkit-scrollbar {
+  width: 6px;
+}
+
+.photo-viewer-stage::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.photo-viewer-stage::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 999px;
+}
+
+.photo-viewer-stage::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.35);
 }
 
 .photo-viewer-stage img {
@@ -556,21 +943,26 @@ body {
   bottom: 16px;
   font-size: 12px;
   color: #e2e8f0;
-  background: rgba(2, 6, 23, 0.8);
+  background: rgba(2, 6, 23, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   padding: 6px 10px;
   border-radius: 999px;
   max-width: 42vw;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
 }
 
+/* ===== 23. Responsive: 1200px ===== */
 @media (max-width: 1200px) {
   .create-user-row {
     grid-template-columns: 1fr 1fr;
   }
 }
 
+/* ===== 24. Responsive: 992px ===== */
 @media (max-width: 992px) {
   .admin-content {
     padding: 12px;
@@ -635,5 +1027,47 @@ body {
   .photo-viewer-stage {
     min-height: 62vh;
     padding: 12px;
+  }
+}
+
+/* ===== 25. Responsive: 576px ===== */
+@media (max-width: 576px) {
+  .admin-content {
+    padding: 8px;
+  }
+
+  .admin-topbar {
+    padding: 10px 12px;
+  }
+
+  .page-card {
+    border-radius: var(--radius-md) !important;
+  }
+
+  .gallery-toolbar-compact {
+    flex-wrap: wrap;
+  }
+
+  .photo-viewer-toolbar .ant-btn > span:not(.anticon) {
+    display: none;
+  }
+
+  .photo-viewer-toolbar .ant-btn .anticon + span {
+    display: none;
+  }
+
+  .photo-viewer-stage {
+    min-height: 55vh;
+    padding: 8px;
+    border-radius: var(--radius-md);
+  }
+
+  .create-user-row {
+    gap: 8px;
+  }
+
+  .map-canvas-wrap {
+    height: min(56vh, 520px);
+    border-radius: var(--radius-md);
   }
 }

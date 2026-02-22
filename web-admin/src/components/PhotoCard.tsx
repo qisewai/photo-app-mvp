@@ -21,6 +21,7 @@ function PhotoCardImpl({
   onOpen,
 }: PhotoCardProps) {
   const [useRaw, setUseRaw] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
   const previewUrl = useMemo(
     () => buildPreviewUrl(item.path, "thumb"),
     [buildPreviewUrl, item.path]
@@ -41,10 +42,12 @@ function PhotoCardImpl({
     <article className="photo-card" onClick={() => onOpen(index)} role="button" tabIndex={0}>
       <div className="photo-card-media">
         <img
+          className={imgLoaded ? "img-loaded" : undefined}
           src={useRaw ? rawUrl : previewUrl}
           alt={item.file_name}
           loading="lazy"
           decoding="async"
+          onLoad={() => setImgLoaded(true)}
           onError={() => setUseRaw(true)}
         />
         {isVideo ? (

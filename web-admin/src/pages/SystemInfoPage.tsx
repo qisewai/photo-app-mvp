@@ -83,7 +83,7 @@ export function SystemInfoPage() {
     <div className="admin-page-grid">
       <Row gutter={[12, 12]}>
         <Col xs={24} md={12} xl={6}>
-          <Card className="page-card" bordered={false}>
+          <Card className="page-card metric-card-blue" bordered={false}>
             <Typography.Text type="secondary">CPU 占用</Typography.Text>
             <Typography.Title level={3}>{formatPercent(info.cpu_usage_percent)}</Typography.Title>
             <Tag color="blue">核心数 {info.cpu_cores}</Tag>
@@ -92,7 +92,7 @@ export function SystemInfoPage() {
         </Col>
 
         <Col xs={24} md={12} xl={6}>
-          <Card className="page-card" bordered={false}>
+          <Card className="page-card metric-card-green" bordered={false}>
             <Typography.Text type="secondary">系统内存</Typography.Text>
             <Typography.Title level={4}>
               {formatBytes(info.used_memory_bytes)} / {formatBytes(info.total_memory_bytes)}
@@ -102,7 +102,7 @@ export function SystemInfoPage() {
         </Col>
 
         <Col xs={24} md={12} xl={6}>
-          <Card className="page-card" bordered={false}>
+          <Card className="page-card metric-card-purple" bordered={false}>
             <Typography.Text type="secondary">后台程序内存</Typography.Text>
             <Typography.Title level={4}>{formatBytes(info.process_memory_bytes)}</Typography.Title>
             <Typography.Text type="secondary">
@@ -116,7 +116,7 @@ export function SystemInfoPage() {
         </Col>
 
         <Col xs={24} md={12} xl={6}>
-          <Card className="page-card" bordered={false}>
+          <Card className="page-card metric-card-amber" bordered={false}>
             <Typography.Text type="secondary">交换分区 / 运行时长</Typography.Text>
             <Typography.Title level={4}>
               {formatBytes(info.used_swap_bytes)} / {formatBytes(info.total_swap_bytes)}
