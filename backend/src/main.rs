@@ -942,7 +942,8 @@ async fn admin_heic_tools(
     require_login(&headers, &state).await?;
     let tools = available_preview_tools();
     Ok(Json(HeicToolStatusResponse {
-        available: !tools.is_empty(),
+        // 兼容历史语义：available 表示图片缩略图工具可用（vipsthumbnail）。
+        available: tools.iter().any(|tool| tool == "vipsthumbnail"),
         tools,
     }))
 }
@@ -3534,6 +3535,9 @@ fn available_preview_tools() -> Vec<String> {
     }
     if command_exists("ffmpeg") {
         out.push("ffmpeg".to_string());
+    }
+    if command_exists("ffprobe") {
+        out.push("ffprobe".to_string());
     }
     out
 }

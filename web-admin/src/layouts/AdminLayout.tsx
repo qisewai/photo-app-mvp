@@ -8,7 +8,6 @@ import {
   ReloadOutlined,
   SettingOutlined,
   TeamOutlined,
-  UnorderedListOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Layout, Menu, Space, Spin, Tag, Typography, message } from "antd";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
@@ -30,9 +29,6 @@ function getPageTitle(pathname: string): string {
   if (pathname.startsWith("/admin/map")) {
     return "地图";
   }
-  if (pathname.startsWith("/admin/jobs")) {
-    return "扫描任务";
-  }
   if (pathname.startsWith("/admin/system")) {
     return "设备信息";
   }
@@ -48,9 +44,6 @@ function getPageTitle(pathname: string): string {
 function getSelectedKey(pathname: string): string {
   if (pathname.startsWith("/admin/map")) {
     return "/admin/map";
-  }
-  if (pathname.startsWith("/admin/jobs")) {
-    return "/admin/jobs";
   }
   if (pathname.startsWith("/admin/system")) {
     return "/admin/system";
@@ -123,7 +116,6 @@ export function AdminLayout() {
     const items: AdminNavItem[] = [
       { key: "/admin/gallery", label: "图库", icon: <PictureOutlined /> },
       { key: "/admin/map", label: "地图", icon: <EnvironmentOutlined /> },
-      { key: "/admin/jobs", label: "扫描任务", icon: <UnorderedListOutlined /> },
       { key: "/admin/system", label: "设备信息", icon: <HddOutlined /> },
       { key: "/admin/settings", label: "系统设置", icon: <SettingOutlined /> },
     ];
