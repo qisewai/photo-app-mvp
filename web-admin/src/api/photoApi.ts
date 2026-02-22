@@ -153,3 +153,10 @@ export function updateAdminUserPassword(token: string, userId: number, password:
     body: JSON.stringify({ password }),
   });
 }
+
+export function deleteAdminUser(token: string, userId: number) {
+  return requestJson<Record<string, never>>(`/api/v1/admin/users/${userId}`, {
+    method: "DELETE",
+    token,
+  });
+}

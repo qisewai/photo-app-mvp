@@ -506,7 +506,7 @@ label, .label {
 
 .user-password-actions {
   display: grid;
-  grid-template-columns: minmax(180px, 280px) auto;
+  grid-template-columns: minmax(180px, 280px) auto auto;
   gap: 8px;
   align-items: center;
 }

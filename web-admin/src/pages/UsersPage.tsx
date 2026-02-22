@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Button, Card, Input, List, Space, Switch, Tag, Typography, message } from "antd";
-import { UserAddOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Input, List, Popconfirm, Space, Switch, Tag, Typography, message } from "antd";
+import { DeleteOutlined, UserAddOutlined } from "@ant-design/icons";
 import { useCallback, useEffect, useState } from "react";
 
-import { createAdminUser, fetchAdminUsers, updateAdminUserPassword } from "../api/photoApi";
+import { createAdminUser, deleteAdminUser, fetchAdminUsers, updateAdminUserPassword } from "../api/photoApi";
 import { useAdminOutletContext } from "../layouts/adminContext";
 
 export function UsersPage() {
@@ -17,6 +17,7 @@ export function UsersPage() {
   const [creatingUser, setCreatingUser] = useState(false);
   const [passwordDraftByUserId, setPasswordDraftByUserId] = useState<Record<number, string>>({});
   const [updatingPasswordUserId, setUpdatingPasswordUserId] = useState<number | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<number | null>(null);
 
   const usersQuery = useQuery({
     queryKey: ["adminUsers", token, refreshNonce],
@@ -79,6 +80,27 @@ export function UsersPage() {
       }
     },
     [apiMessage, handleApiError, passwordDraftByUserId, token]
+  );
+
+  const handleDeleteUser = useCallback(
+    async (userId: number) => {
+      try {
+        setDeletingUserId(userId);
+        await deleteAdminUser(token, userId);
+        apiMessage.success("用户已删除");
+        setPasswordDraftByUserId((prev) => {
+          const next = { ...prev };
+          delete next[userId];
+          return next;
+        });
+        setRefreshNonce((value) => value + 1);
+      } catch (error) {
+        handleApiError(error, "删除用户失败");
+      } finally {
+        setDeletingUserId(null);
+      }
+    },
+    [apiMessage, handleApiError, token]
   );
 
   if (!me.is_admin) {
@@ -153,6 +175,25 @@ export function UsersPage() {
                   >
                     更新密码
                   </Button>
+                  <Popconfirm
+                    title="确认删除用户？"
+                    description={`删除 ${item.username} 后将级联清理该用户目录、媒体索引与备份记录`}
+                    okText="删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    disabled={item.id === me.user_id}
+                    onConfirm={() => void handleDeleteUser(item.id)}
+                  >
+                    <Button
+                      danger
+                      size="small"
+                      icon={<DeleteOutlined />}
+                      loading={deletingUserId === item.id}
+                      disabled={item.id === me.user_id}
+                    >
+                      删除用户
+                    </Button>
+                  </Popconfirm>
                 </Space>
               </div>
             </List.Item>

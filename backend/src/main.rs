@@ -675,6 +675,7 @@ async fn main() -> anyhow::Result<()> {
             "/api/v1/admin/users",
             get(admin_list_users).post(admin_create_user),
         )
+        .route("/api/v1/admin/users/:id", delete(admin_delete_user))
         .route(
             "/api/v1/admin/users/:id/password",
             put(admin_update_user_password),
@@ -2249,6 +2250,85 @@ async fn admin_update_user_password(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let session = require_admin(&headers, &state).await?;
+    if id == session.user_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "不允许删除当前登录用户".to_string(),
+        ));
+    }
+
+    enum DeleteUserResult {
+        Deleted,
+        NotFound,
+        LastAdmin,
+    }
+
+    let db_path = state.db_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let conn = open_db(&db_path)?;
+
+        let target_is_admin = conn
+            .query_row(
+                "SELECT is_admin FROM users WHERE id = ?1",
+                params![id],
+                |row| Ok(row.get::<_, i64>(0)? == 1),
+            )
+            .optional()?;
+        let Some(target_is_admin) = target_is_admin else {
+            return Ok::<DeleteUserResult, anyhow::Error>(DeleteUserResult::NotFound);
+        };
+
+        if target_is_admin {
+            let admin_count: i64 =
+                conn.query_row("SELECT COUNT(1) FROM users WHERE is_admin = 1", [], |row| {
+                    row.get(0)
+                })?;
+            if admin_count <= 1 {
+                return Ok(DeleteUserResult::LastAdmin);
+            }
+        }
+
+        let deleted = conn.execute("DELETE FROM users WHERE id = ?1", params![id])?;
+        if deleted == 0 {
+            return Ok(DeleteUserResult::NotFound);
+        }
+
+        Ok(DeleteUserResult::Deleted)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除用户任务失败: {e}"),
+        )
+    })?
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("删除用户失败: {e}"),
+        )
+    })?;
+
+    match result {
+        DeleteUserResult::Deleted => {
+            // 用户已删除后，清理该用户所有会话，避免旧 token 继续访问。
+            let mut sessions = state.sessions.write().await;
+            sessions.retain(|_, value| value.user_id != id);
+            Ok(StatusCode::NO_CONTENT)
+        }
+        DeleteUserResult::NotFound => Err((StatusCode::NOT_FOUND, "用户不存在".to_string())),
+        DeleteUserResult::LastAdmin => {
+            Err((StatusCode::CONFLICT, "不能删除最后一个管理员".to_string()))
+        }
+    }
 }
 
 fn with_scan_runtime<T>(state: &AppState, f: impl FnOnce(&mut ScanRuntime) -> T) -> T {
