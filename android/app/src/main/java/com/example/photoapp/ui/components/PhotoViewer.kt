@@ -178,6 +178,14 @@ fun ImmersivePhotoViewer(
     val enterAlpha = remember { Animatable(1f) }
     // 入场时缩略图放大过渡进度：0 -> 1
     val thumbRevealProgress = remember { Animatable(0f) }
+    // 退场时共享元素回收进度：0 -> 1（全屏 -> 缩略图位置）。
+    val dismissProgress = remember { Animatable(0f) }
+    // 退场动画状态：防止重复触发关闭。
+    var dismissing by remember { mutableStateOf(false) }
+    // 退场动画使用的媒体：优先当前页，保证视觉连续。
+    var dismissOverlayPhoto by remember { mutableStateOf<UnifiedPhotoItem?>(null) }
+    // 退场浮层宽高比缓存，避免跨页关闭时比例跳变。
+    var dismissOverlayAspect by remember { mutableFloatStateOf(0f) }
 
     // 是否有共享元素起点（不依赖 viewerSize，用于入场动画策略判断）。
     val hasSharedElementOrigin = frozenLaunchBoundsInWindow != null &&
@@ -201,6 +209,12 @@ fun ImmersivePhotoViewer(
         hasLaunchBounds &&
             (sharedGrowActive || !sharedThumbReady)
         )
+    // 共享元素反向回收进行中。
+    val sharedDismissActive = dismissing &&
+        hasLaunchBounds &&
+        dismissOverlayPhoto != null
+    // 入场/退场任一阶段都需要覆盖 pager。
+    val sharedOverlayVisible = sharedElementOverlayVisible || sharedDismissActive
 
     // key(viewerSessionToken) 已保证每次打开是全新 composable，remember 初始值即正确状态。
     // 仅处理无共享元素起点的降级：直接跳过动画。
@@ -231,15 +245,32 @@ fun ImmersivePhotoViewer(
         }
     }
 
-    // 关闭详情：直接关闭，避免异步回调未触发导致状态残留。
-    val animatedDismiss: () -> Unit = remember(onDismiss, scope) {
-        {
-            // 退出前先复位透明度相关状态，避免极端时序下页面“透明卡住”。
+    // 关闭详情：有共享起点时执行与入场相反的回收动画。
+    val animatedDismiss: () -> Unit = dismiss@{
+        if (dismissing) return@dismiss
+        val currentPhoto = photos.getOrNull(pagerState.currentPage) ?: launchPhoto
+        if (!hasLaunchBounds || currentPhoto == null) {
             backgroundAlpha = 1f
             sharedThumbReady = true
-            scope.launch {
-                thumbRevealProgress.snapTo(1f)
-            }
+            scope.launch { thumbRevealProgress.snapTo(1f) }
+            onDismiss()
+            return@dismiss
+        }
+        dismissing = true
+        dismissOverlayPhoto = currentPhoto
+        dismissOverlayAspect = 0f
+        controlsVisible = false
+        detailVisible = false
+        // 保证退场起点稳定：先回到完整详情态再执行回收。
+        backgroundAlpha = 1f
+        scope.launch {
+            sharedThumbReady = true
+            thumbRevealProgress.snapTo(1f)
+            dismissProgress.snapTo(0f)
+            dismissProgress.animateTo(
+                1f,
+                tween(durationMillis = SharedElementShrinkDurationMs, easing = FastOutSlowInEasing)
+            )
             onDismiss()
         }
     }
@@ -288,7 +319,11 @@ fun ImmersivePhotoViewer(
     if (!view.isInEditMode) {
         // 点击后显示系统栏；默认沉浸隐藏。
         // 共享元素阶段保持原页面系统栏状态，避免入场瞬间闪动。
-        val showSystemBars = controlsVisible || detailVisible || (sharedElementOverlayVisible && sharedThumbReady)
+        // 退场共享动画期间强制维持系统栏可见，避免 onDispose 时主页面发生可见抖动。
+        val showSystemBars = controlsVisible ||
+            detailVisible ||
+            sharedDismissActive ||
+            (sharedElementOverlayVisible && sharedThumbReady)
         DisposableEffect(view, viewerBackgroundColor, chromeBarColor, showSystemBars) {
             val window = (view.context as Activity).window
             val controller = WindowCompat.getInsetsController(window, view)
@@ -343,6 +378,8 @@ fun ImmersivePhotoViewer(
                     alpha = when {
                         // 共享缩略图未就绪时，不画全屏背景，避免“先白一下再动画”。
                         hasSharedElementOrigin && sharedElementOverlayVisible && !sharedThumbReady -> 0f
+                        // 退场时背景跟随回收进度淡出。
+                        sharedDismissActive -> (1f - dismissProgress.value).coerceIn(0f, 1f) * backgroundAlpha
                         // 共享缩略图就绪后，再跟随展开进度渐显背景。
                         sharedElementOverlayVisible && hasLaunchBounds && sharedThumbReady -> {
                             thumbRevealProgress.value * backgroundAlpha
@@ -362,7 +399,7 @@ fun ImmersivePhotoViewer(
                     .fillMaxSize()
                     .graphicsLayer {
                         // 共享元素覆盖期间隐藏 pager，展开完成后瞬切显示。
-                        alpha = if (sharedElementOverlayVisible) 0f else 1f
+                        alpha = if (sharedOverlayVisible) 0f else 1f
                     },
                 userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
@@ -435,42 +472,51 @@ fun ImmersivePhotoViewer(
                 null
             }
             val launchBoundsLocalPx = launchBoundsLocal?.let { scaleRect(it, coordinateToPxScale) }
+            val overlayPhoto = if (sharedDismissActive) dismissOverlayPhoto else launchPhoto
             if (
-                launchPhoto != null &&
+                overlayPhoto != null &&
                 launchBoundsLocalPx != null &&
                 hasSharedElementOrigin &&
-                sharedElementOverlayVisible
+                sharedOverlayVisible
             ) {
-                val launchModel = buildViewerThumbModel(launchPhoto, adminToken)
-                    ?: buildViewerImageModel(launchPhoto, adminToken)
+                val overlayModel = buildViewerThumbModel(overlayPhoto, adminToken)
+                    ?: buildViewerImageModel(overlayPhoto, adminToken)
                 val containerW = viewerSize.width.toFloat().coerceAtLeast(1f)
                 val containerH = viewerSize.height.toFloat().coerceAtLeast(1f)
-                val transitionProgress = when {
-                    // 布局未就绪：先停在起点，避免闪动。
-                    !hasLaunchBounds -> 0f
-                    // 缩略图未就绪前，固定停在起点，避免先用终态尺寸参与计算。
-                    !sharedThumbReady -> 0f
-                    sharedGrowActive -> thumbRevealProgress.value.coerceIn(0f, 1f)
-                    else -> 1f
+                val transitionProgress = if (sharedDismissActive) {
+                    dismissProgress.value.coerceIn(0f, 1f)
+                } else {
+                    when {
+                        // 布局未就绪：先停在起点，避免闪动。
+                        !hasLaunchBounds -> 0f
+                        // 缩略图未就绪前，固定停在起点，避免先用终态尺寸参与计算。
+                        !sharedThumbReady -> 0f
+                        sharedGrowActive -> thumbRevealProgress.value.coerceIn(0f, 1f)
+                        else -> 1f
+                    }
                 }
                 val fallbackAspect = (launchBoundsLocalPx.width / launchBoundsLocalPx.height)
                     .takeIf { it.isFinite() && it > 0f } ?: 1f
-                val imageAspect = if (sharedThumbAspect > 0f) sharedThumbAspect else fallbackAspect
+                val imageAspect = when {
+                    sharedDismissActive && dismissOverlayAspect > 0f -> dismissOverlayAspect
+                    !sharedDismissActive && sharedThumbAspect > 0f -> sharedThumbAspect
+                    else -> fallbackAspect
+                }
                 val viewerFitRect = computeFitRect(containerW, containerH, imageAspect)
-                // 与照片墙缩略图圆角一致：起点 2dp -> 终点 0dp。
-                val cornerRadius = lerpFloat(2f, 0f, transitionProgress)
+                // 与照片墙缩略图圆角一致：入场 2dp->0dp；退场 0dp->2dp。
+                val cornerRadius = if (sharedDismissActive) {
+                    lerpFloat(0f, 2f, transitionProgress)
+                } else {
+                    lerpFloat(2f, 0f, transitionProgress)
+                }
 
-                // 共享元素动画按你描述的思路收敛成 3 步：
-                // 1) 拿到照片墙缩略图窗口 rect（launchBoundsLocal，已从 window 坐标转换为 viewer 局部坐标）
-                // 2) 根据图片宽高比反推出“未裁切内容 rect”（startUncroppedRect）
-                // 3) 将未裁切 rect 过渡到全屏 Fit rect（viewerFitRect）
-                val overlayRequest = remember(launchModel, openSessionToken) {
+                val overlayRequest = remember(overlayModel, openSessionToken, sharedDismissActive) {
                     ImageRequest.Builder(context)
-                        .data(launchModel)
+                        .data(overlayModel)
                         .allowHardware(true)
                         .precision(Precision.INEXACT)
                         .apply {
-                            val keyModel = launchModel
+                            val keyModel = overlayModel
                             if (!keyModel.isNullOrBlank()) {
                                 memoryCacheKey(buildThumbMemoryCacheKey(keyModel, gridThumbSizePx))
                             }
@@ -481,7 +527,7 @@ fun ImmersivePhotoViewer(
                         .build()
                 }
 
-                if (!hasLaunchBounds || !sharedThumbReady) {
+                if (!sharedDismissActive && (!hasLaunchBounds || !sharedThumbReady)) {
                     // 布局/缩略图未就绪：先画一帧与照片墙一致的 Crop 缩略图，避免出现“从 0 变大”的错觉。
                     Box(
                         modifier = Modifier
@@ -516,18 +562,29 @@ fun ImmersivePhotoViewer(
                                 sharedThumbReady = true
                                 scope.launch { thumbRevealProgress.snapTo(1f) }
                             },
-                            contentDescription = launchPhoto.fileName,
+                            contentDescription = overlayPhoto.fileName,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 } else {
+                    // 共享元素几何：先反推照片墙裁切前矩形，再按方向插值。
                     val startUncroppedRect = computeCropExpandedRect(launchBoundsLocalPx, imageAspect)
-                    val currentUncroppedRect = lerpRect(
-                        start = startUncroppedRect,
-                        end = viewerFitRect,
-                        fraction = transitionProgress
-                    )
+                    val currentUncroppedRect = if (sharedDismissActive) {
+                        // 退场：详情 Fit 矩形 -> 照片墙裁切前矩形。
+                        lerpRect(
+                            start = viewerFitRect,
+                            end = startUncroppedRect,
+                            fraction = transitionProgress
+                        )
+                    } else {
+                        // 入场：照片墙裁切前矩形 -> 详情 Fit 矩形。
+                        lerpRect(
+                            start = startUncroppedRect,
+                            end = viewerFitRect,
+                            fraction = transitionProgress
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .offset {
@@ -553,7 +610,12 @@ fun ImmersivePhotoViewer(
                                 val iw = drawable.intrinsicWidth
                                 val ih = drawable.intrinsicHeight
                                 if (iw > 0 && ih > 0) {
-                                    sharedThumbAspect = iw.toFloat() / ih.toFloat()
+                                    val aspect = iw.toFloat() / ih.toFloat()
+                                    if (sharedDismissActive) {
+                                        dismissOverlayAspect = aspect
+                                    } else {
+                                        sharedThumbAspect = aspect
+                                    }
                                 }
                                 sharedThumbReady = true
                             },
@@ -561,7 +623,7 @@ fun ImmersivePhotoViewer(
                                 sharedThumbReady = true
                                 scope.launch { thumbRevealProgress.snapTo(1f) }
                             },
-                            contentDescription = launchPhoto.fileName,
+                            contentDescription = overlayPhoto.fileName,
                             // currentUncroppedRect 的宽高比与图片一致，FillBounds 不会产生形变。
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize()
@@ -959,10 +1021,8 @@ private fun ZoomableImageUnified(
                                 val vy = velocity?.y ?: 0f
 
                                 if (abs(currentDismissY) > dismissThresholdPx || abs(vy) > 1500f) {
-                                    // 超过阈值 → 关闭
+                                    // 超过阈值：直接触发详情退场，使用与入场相反的共享元素回收动画。
                                     scope.launch {
-                                        val targetY = if (currentDismissY > 0) viewportSize.height.toFloat() else -viewportSize.height.toFloat()
-                                        dismissOffsetY.animateTo(targetY, tween(200, easing = FastOutSlowInEasing))
                                         onDismiss()
                                     }
                                 } else {
@@ -1430,8 +1490,10 @@ private fun buildThumbMemoryCacheKey(model: String, sizePx: Int): String {
 private const val MIN_SCALE = 1f
 private const val MAX_SCALE = 5f
 private const val DOUBLE_TAP_SCALE = 2.5f
-// 共享元素放大时长：恢复为日常使用的较短时长。
-private const val SharedElementGrowDurationMs = 280
+// 共享元素放大时长：进一步缩短，提升进入响应速度。
+private const val SharedElementGrowDurationMs = 180
+// 共享元素回收时长：与入场一致，提升返回响应速度。
+private const val SharedElementShrinkDurationMs = 180
 private const val SharedThumbFallbackTimeoutMs = 520
 
 // 双击缩放动画 - 快速流畅
