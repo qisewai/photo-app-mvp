@@ -1,5 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Card, Spin, Tag, Typography } from "antd";
+import { Alert, Badge, Button, Card, Spin, Tag, Tooltip, Empty, Space, message } from "antd";
+import {
+  EnvironmentOutlined,
+  ReloadOutlined,
+  PictureOutlined,
+  ClusterOutlined,
+  HeatMapOutlined,
+  AimOutlined,
+  ExclamationCircleOutlined,
+} from "@ant-design/icons";
 import maplibregl, { type GeoJSONSource, type StyleSpecification } from "maplibre-gl";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -38,17 +47,17 @@ const OSM_STYLE: StyleSpecification = {
 };
 
 interface MapViewport {
-  minLng: number; // 当前视野最小经度
-  minLat: number; // 当前视野最小纬度
-  maxLng: number; // 当前视野最大经度
-  maxLat: number; // 当前视野最大纬度
-  zoom: number; // 当前地图缩放级别
+  minLng: number;
+  minLat: number;
+  maxLng: number;
+  maxLat: number;
+  zoom: number;
 }
 
 interface ViewerState {
-  open: boolean; // 是否显示大图浏览器
-  index: number; // 当前浏览图片索引
-  photos: PhotoItem[]; // 当前浏览集合
+  open: boolean;
+  index: number;
+  photos: PhotoItem[];
 }
 
 function toPhotoItem(item: GeoPhotoItem): PhotoItem {
@@ -104,13 +113,13 @@ export function MapPage() {
 
   const [mapReady, setMapReady] = useState(false);
   const [viewport, setViewport] = useState<MapViewport | null>(null);
-  // 当前缩放层级下处于“未聚合单点（蓝点）”状态的照片 ID 集合。
   const [singlePointPhotoIds, setSinglePointPhotoIds] = useState<Set<number>>(new Set());
   const [viewer, setViewer] = useState<ViewerState>({
     open: false,
     index: 0,
     photos: [],
   });
+  const [showHeatmap, setShowHeatmap] = useState(true);
 
   const buildPreviewUrl = useCallback(
     (path: string, size: "thumb" | "viewer" = "viewer") => {
@@ -160,7 +169,7 @@ export function MapPage() {
       const markerMap = markerRefs.current;
       const nextIds = new Set<number>(items.map((item) => item.id));
 
-      // 先移除视野中已不存在的 marker，避免残留。
+      // Remove markers not in viewport
       for (const [photoId, marker] of markerMap.entries()) {
         if (nextIds.has(photoId)) {
           continue;
@@ -169,7 +178,7 @@ export function MapPage() {
         markerMap.delete(photoId);
       }
 
-      // 只增量创建/更新 marker，避免每次缩放后全量闪烁。
+      // Create/update markers incrementally
       for (const item of items) {
         const existing = markerMap.get(item.id);
         if (existing) {
@@ -226,7 +235,6 @@ export function MapPage() {
     const bounds = map.getBounds();
     let minLng = bounds.getWest();
     let maxLng = bounds.getEast();
-    // 穿越反经线时，降级为整球范围，避免区间反向。
     if (minLng > maxLng) {
       minLng = -180;
       maxLng = 180;
@@ -257,7 +265,6 @@ export function MapPage() {
       if (!props) {
         continue;
       }
-      // point_count 存在表示聚合点；只保留未聚合单点。
       if (props.point_count !== undefined && props.point_count !== null) {
         continue;
       }
@@ -303,7 +310,6 @@ export function MapPage() {
           data: buildGeoJson([]),
           cluster: true,
           clusterRadius: 52,
-          // 聚合解散后立即进入缩略图模式，避免出现“单点蓝点”过渡阶段。
           clusterMaxZoom: CLUSTER_MAX_ZOOM,
         });
       }
@@ -359,15 +365,7 @@ export function MapPage() {
             80,
             "#2563eb",
           ],
-          "circle-radius": [
-            "step",
-            ["get", "point_count"],
-            16,
-            20,
-            22,
-            80,
-            30,
-          ],
+          "circle-radius": ["step", ["get", "point_count"], 16, 20, 22, 80, 30],
           "circle-opacity": 0.85,
         },
       } as any);
@@ -491,7 +489,6 @@ export function MapPage() {
   const mapQuery = useQuery({
     queryKey: ["adminMapPhotos", token, viewportKey],
     enabled: Boolean(token) && Boolean(viewport) && mapReady,
-    // 保留上一帧查询结果，避免缩放后短暂变空引发闪动。
     placeholderData: (previousData) => previousData,
     queryFn: async () => {
       if (!viewport) {
@@ -540,21 +537,18 @@ export function MapPage() {
     if (heatSource) {
       (heatSource as GeoJSONSource).setData(geoJson as GeoJSON.FeatureCollection);
     }
-    // 数据换帧后同步当前“单点蓝点”集合，驱动单点缩略图显示。
     window.requestAnimationFrame(() => {
       syncSinglePointPhotoIds();
     });
   }, [geoJson, mapReady, syncSinglePointPhotoIds]);
 
   const currentZoom = viewport?.zoom ?? 0;
-  // 地图缩放超过聚合最大层级后，直接切换为缩略图模式。
   const inThumbMode = currentZoom > CLUSTER_MAX_ZOOM;
-  // 在聚合模式下，单点蓝点也显示为缩略图。
   const hasSinglePointThumbs = singlePointPhotoIds.size > 0;
   const shouldShowThumbMarkers = inThumbMode || hasSinglePointThumbs;
+
   const thumbItems = useMemo(() => {
     if (inThumbMode) {
-      // 取消缩略图上限，先观察真实场景流畅度。
       return geoItems;
     }
     if (!hasSinglePointThumbs) {
@@ -562,6 +556,7 @@ export function MapPage() {
     }
     return geoItems.filter((item) => singlePointPhotoIds.has(item.id));
   }, [geoItems, hasSinglePointThumbs, inThumbMode, singlePointPhotoIds]);
+
   useEffect(() => {
     thumbItemsRef.current = thumbItems;
   }, [thumbItems]);
@@ -571,7 +566,6 @@ export function MapPage() {
     if (!mapReady || !map) {
       return;
     }
-    // 进入缩略图模式时隐藏蓝点层，避免与缩略图重复或过渡闪烁。
     const hidePointLayer = shouldShowThumbMarkers;
     if (map.getLayer(LAYER_POINT)) {
       map.setLayoutProperty(LAYER_POINT, "visibility", hidePointLayer ? "none" : "visible");
@@ -583,7 +577,6 @@ export function MapPage() {
     if (!mapReady || !map) {
       return;
     }
-
     if (thumbItems.length === 0) {
       clearThumbnailMarkers();
       return;
@@ -591,19 +584,116 @@ export function MapPage() {
     syncThumbnailMarkers(thumbItems);
   }, [clearThumbnailMarkers, mapReady, syncThumbnailMarkers, thumbItems]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map) {
+      return;
+    }
+    if (map.getLayer(LAYER_HEAT)) {
+      map.setLayoutProperty(LAYER_HEAT, "visibility", showHeatmap ? "visible" : "none");
+    }
+  }, [mapReady, showHeatmap]);
+
+  const handleResetView = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.flyTo({ center: [104, 35], zoom: 3 });
+  };
+
+  const handleLocateMe = () => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          map.flyTo({
+            center: [position.coords.longitude, position.coords.latitude],
+            zoom: 12,
+          });
+        },
+        () => {
+          message.error("无法获取当前位置");
+        }
+      );
+    }
+  };
+
   return (
     <div className="admin-page-grid">
-      <Card className="page-card map-page-card" bordered={false}>
-        <div className="map-meta-row">
-          <Tag color={shouldShowThumbMarkers ? "processing" : "default"}>
-            {inThumbMode ? "缩略图模式" : hasSinglePointThumbs ? "聚合+单点缩略图" : "聚合模式"}
-          </Tag>
-          <Typography.Text type="secondary">
-            当前视野照片：{mapQuery.data?.total_in_bbox ?? 0}
-          </Typography.Text>
-          <Typography.Text type="secondary">
-            缩放级别：{currentZoom.toFixed(2)}
-          </Typography.Text>
+      <Card
+        className="page-card map-page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <EnvironmentOutlined style={{ color: "var(--primary)" }} />
+            <span>照片地图</span>
+          </div>
+        }
+      >
+        {/* Stats Bar */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 12,
+            marginBottom: 16,
+            padding: 12,
+            background: "rgba(248, 250, 252, 0.8)",
+            borderRadius: 12,
+          }}
+        >
+          <Space size={16} wrap>
+            <Badge
+              count={mapQuery.data?.total_in_bbox ?? 0}
+              style={{ backgroundColor: "#3b82f6" }}
+              overflowCount={9999}
+            >
+              <Tag icon={<PictureOutlined />} color="blue">
+                当前视野照片
+              </Tag>
+            </Badge>
+
+            <Tag
+              icon={inThumbMode ? <PictureOutlined /> : <ClusterOutlined />}
+              color={inThumbMode ? "green" : "purple"}
+            >
+              {inThumbMode ? "缩略图模式" : "聚合模式"}
+            </Tag>
+
+            <Tag icon={<AimOutlined />} color="default">
+              缩放: {currentZoom.toFixed(1)}
+            </Tag>
+
+            {mapQuery.data?.truncated && (
+              <Tag icon={<ExclamationCircleOutlined />} color="warning">
+                数据已截断
+              </Tag>
+            )}
+          </Space>
+
+          <Space>
+            <Tooltip title="显示/隐藏热力图">
+              <Button
+                icon={<HeatMapOutlined />}
+                type={showHeatmap ? "primary" : "default"}
+                onClick={() => setShowHeatmap(!showHeatmap)}
+              >
+                热力图
+              </Button>
+            </Tooltip>
+            <Tooltip title="定位到当前位置">
+              <Button icon={<AimOutlined />} onClick={handleLocateMe}>
+                定位
+              </Button>
+            </Tooltip>
+            <Tooltip title="重置视图">
+              <Button icon={<ReloadOutlined />} onClick={handleResetView}>
+                重置
+              </Button>
+            </Tooltip>
+          </Space>
         </div>
 
         {mapQuery.data?.truncated && (
@@ -611,7 +701,9 @@ export function MapPage() {
             className="map-alert"
             type="warning"
             showIcon
-            message="当前视野点位过多，结果已截断。可继续放大地图查看更精确结果。"
+            message="当前视野点位过多，结果已截断"
+            description="可继续放大地图查看更精确结果"
+            style={{ marginBottom: 16, borderRadius: 12 }}
           />
         )}
 
@@ -620,9 +712,18 @@ export function MapPage() {
           {mapQuery.isFetching && (
             <div className="map-loading-mask">
               <Spin size="small" />
+              <span>加载中...</span>
             </div>
           )}
         </div>
+
+        {geoItems.length === 0 && !mapQuery.isFetching && (
+          <Empty
+            style={{ marginTop: 40 }}
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="当前视野内没有带位置信息的照片"
+          />
+        )}
       </Card>
 
       <PhotoViewer

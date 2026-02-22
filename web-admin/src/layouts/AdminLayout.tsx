@@ -8,29 +8,33 @@ import {
   ReloadOutlined,
   SettingOutlined,
   TeamOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
 } from "@ant-design/icons";
 import { Alert, Button, Layout, Menu, Space, Spin, Tag, Typography, message } from "antd";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { Navigate, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { Navigate, Outlet, useLocation, useNavigate, Link } from "react-router-dom";
 
 import { AuthExpiredError } from "../api/client";
 import { adminMe } from "../api/photoApi";
 import { TOKEN_EXPIRE_KEY, TOKEN_KEY } from "../constants/auth";
 
 const { Sider, Header, Content } = Layout;
+const { Title } = Typography;
 
 interface AdminNavItem {
-  key: string; // 菜单路由键
-  label: string; // 菜单显示文案
-  icon: ReactNode; // 菜单图标
+  key: string;
+  label: string;
+  icon: ReactNode;
+  badge?: number;
 }
 
 function getPageTitle(pathname: string): string {
   if (pathname.startsWith("/admin/map")) {
-    return "地图";
+    return "地图浏览";
   }
   if (pathname.startsWith("/admin/system")) {
-    return "设备信息";
+    return "系统监控";
   }
   if (pathname.startsWith("/admin/settings")) {
     return "系统设置";
@@ -38,7 +42,7 @@ function getPageTitle(pathname: string): string {
   if (pathname.startsWith("/admin/users")) {
     return "用户管理";
   }
-  return "图库";
+  return "照片图库";
 }
 
 function getSelectedKey(pathname: string): string {
@@ -57,18 +61,50 @@ function getSelectedKey(pathname: string): string {
   return "/admin/gallery";
 }
 
+function getBreadcrumbItems(pathname: string): Array<{ label: string; path?: string }> {
+  const items: Array<{ label: string; path?: string }> = [{ label: "首页", path: "/admin/gallery" }];
+  
+  if (pathname.startsWith("/admin/map")) {
+    items.push({ label: "地图浏览" });
+  } else if (pathname.startsWith("/admin/system")) {
+    items.push({ label: "系统监控" });
+  } else if (pathname.startsWith("/admin/settings")) {
+    items.push({ label: "系统设置" });
+  } else if (pathname.startsWith("/admin/users")) {
+    items.push({ label: "用户管理" });
+  } else if (pathname.startsWith("/admin/gallery")) {
+    items.push({ label: "照片图库" });
+  }
+  
+  return items;
+}
+
 export function AdminLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const [apiMessage, contextHolder] = message.useMessage();
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY));
+  const [collapsed, setCollapsed] = useState(false);
+
+  // Check for mobile viewport
+  useEffect(() => {
+    const checkMobile = () => {
+      if (window.innerWidth <= 992) {
+        setCollapsed(true);
+      }
+    };
+    checkMobile();
+    window.addEventListener("resize", checkMobile);
+    return () => window.removeEventListener("resize", checkMobile);
+  }, []);
 
   const logout = useCallback(() => {
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(TOKEN_EXPIRE_KEY);
     setToken(null);
     navigate("/admin/login", { replace: true });
-  }, [navigate]);
+    apiMessage.success("已安全退出登录");
+  }, [navigate, apiMessage]);
 
   const handleApiError = useCallback(
     (error: unknown, fallbackMessage: string) => {
@@ -114,9 +150,9 @@ export function AdminLayout() {
 
   const navItems = useMemo<AdminNavItem[]>(() => {
     const items: AdminNavItem[] = [
-      { key: "/admin/gallery", label: "图库", icon: <PictureOutlined /> },
-      { key: "/admin/map", label: "地图", icon: <EnvironmentOutlined /> },
-      { key: "/admin/system", label: "设备信息", icon: <HddOutlined /> },
+      { key: "/admin/gallery", label: "照片图库", icon: <PictureOutlined /> },
+      { key: "/admin/map", label: "地图浏览", icon: <EnvironmentOutlined /> },
+      { key: "/admin/system", label: "系统监控", icon: <HddOutlined /> },
       { key: "/admin/settings", label: "系统设置", icon: <SettingOutlined /> },
     ];
     if (meQuery.data?.is_admin) {
@@ -124,6 +160,8 @@ export function AdminLayout() {
     }
     return items;
   }, [meQuery.data?.is_admin]);
+
+  const breadcrumbItems = useMemo(() => getBreadcrumbItems(location.pathname), [location.pathname]);
 
   if (!token) {
     return <Navigate to="/admin/login" replace />;
@@ -152,7 +190,7 @@ export function AdminLayout() {
     return (
       <div className="admin-loading">
         {contextHolder}
-        <Spin tip="正在加载管理后台..." />
+        <Spin tip="正在加载管理后台..." size="large" />
       </div>
     );
   }
@@ -161,19 +199,23 @@ export function AdminLayout() {
     <Layout className="admin-shell">
       {contextHolder}
       <Sider
-        width={246}
+        width={256}
         className="admin-sider"
         breakpoint="lg"
         collapsedWidth={72}
+        collapsed={collapsed}
+        onCollapse={setCollapsed}
+        trigger={null}
       >
         <div className="admin-brand">
           <AppstoreOutlined />
-          <span>Photo Admin</span>
+          {!collapsed && <span>Photo Admin</span>}
         </div>
         <Menu
           mode="inline"
           selectedKeys={[getSelectedKey(location.pathname)]}
           className="admin-menu"
+          inlineCollapsed={collapsed}
           items={navItems.map((item) => ({
             key: item.key,
             icon: item.icon,
@@ -186,15 +228,53 @@ export function AdminLayout() {
       <Layout className="admin-main">
         <Header className="admin-topbar">
           <div className="admin-topbar-left">
-            <Typography.Title level={4}>{getPageTitle(location.pathname)}</Typography.Title>
+            <Button
+              type="text"
+              icon={collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+              onClick={() => setCollapsed(!collapsed)}
+              style={{ fontSize: 16, width: 40, height: 40, padding: 0 }}
+            />
+            <div>
+              <Title level={4} style={{ margin: 0, fontSize: 18 }}>
+                {getPageTitle(location.pathname)}
+              </Title>
+              <div className="admin-breadcrumb">
+                {breadcrumbItems.map((item, index) => (
+                  <span key={index}>
+                    {index > 0 && <span className="admin-breadcrumb-separator">/</span>}
+                    {item.path ? (
+                      <Link to={item.path} style={{ color: "var(--primary)" }}>
+                        {item.label}
+                      </Link>
+                    ) : (
+                      <span style={{ color: "var(--text-sub)" }}>{item.label}</span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            </div>
           </div>
-          <Space>
-            <Tag color="blue">{meQuery.data.username}</Tag>
-            {meQuery.data.is_admin && <Tag color="gold">管理员</Tag>}
-            <Button icon={<ReloadOutlined />} onClick={() => window.location.reload()}>
-              刷新页面
+          <Space size={12}>
+            <Tag color="blue" style={{ borderRadius: 999, padding: "4px 12px" }}>
+              {meQuery.data.username}
+            </Tag>
+            {meQuery.data.is_admin && (
+              <Tag color="gold" style={{ borderRadius: 999, padding: "4px 12px" }}>
+                管理员
+              </Tag>
+            )}
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => window.location.reload()}
+              style={{ borderRadius: 8 }}
+            >
+              刷新
             </Button>
-            <Button icon={<LogoutOutlined />} onClick={logout}>
+            <Button
+              icon={<LogoutOutlined />}
+              onClick={logout}
+              style={{ borderRadius: 8 }}
+            >
               退出
             </Button>
           </Space>

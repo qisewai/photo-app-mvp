@@ -3,19 +3,31 @@ import {
   Alert,
   Button,
   Card,
-  Divider,
   Input,
   InputNumber,
   List,
   Popconfirm,
-  Space,
   Switch,
   Tag,
   Typography,
   message,
+  Badge,
 } from "antd";
-import { DeleteOutlined, PlusOutlined, StopOutlined, SyncOutlined } from "@ant-design/icons";
+import {
+  DeleteOutlined,
+  PlusOutlined,
+  StopOutlined,
+  SyncOutlined,
+  FolderOutlined,
+  ToolOutlined,
+  ClockCircleOutlined,
+  CheckCircleOutlined,
+  ExclamationCircleOutlined,
+  PlayCircleOutlined,
+  PauseCircleOutlined,
+} from "@ant-design/icons";
 import dayjs from "dayjs";
+import relativeTime from "dayjs/plugin/relativeTime";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
@@ -32,12 +44,16 @@ import {
 import { useAdminOutletContext } from "../layouts/adminContext";
 import type { ScanJobItem } from "../types";
 
-const SCAN_STATUS_MAP: Record<string, { color: string; label: string }> = {
-  queued: { color: "default", label: "排队中" },
-  running: { color: "processing", label: "扫描中" },
-  success: { color: "success", label: "已完成" },
-  stopped: { color: "warning", label: "已停止" },
-  failed: { color: "error", label: "失败" },
+dayjs.extend(relativeTime);
+
+const { Text } = Typography;
+
+const SCAN_STATUS_MAP: Record<string, { color: string; label: string; icon: React.ReactNode }> = {
+  queued: { color: "default", label: "排队中", icon: <ClockCircleOutlined /> },
+  running: { color: "processing", label: "扫描中", icon: <SyncOutlined spin /> },
+  success: { color: "success", label: "已完成", icon: <CheckCircleOutlined /> },
+  stopped: { color: "warning", label: "已停止", icon: <PauseCircleOutlined /> },
+  failed: { color: "error", label: "失败", icon: <ExclamationCircleOutlined /> },
 };
 
 function formatDateTime(ts: number | null): string {
@@ -47,8 +63,78 @@ function formatDateTime(ts: number | null): string {
   return dayjs.unix(ts).format("YYYY-MM-DD HH:mm:ss");
 }
 
+function formatRelativeTime(ts: number | null): string {
+  if (!ts) {
+    return "-";
+  }
+  return dayjs.unix(ts).fromNow();
+}
+
+function formatDuration(seconds: number): string {
+  if (seconds < 60) {
+    return `${seconds}秒`;
+  }
+  if (seconds < 3600) {
+    return `${Math.floor(seconds / 60)}分钟`;
+  }
+  return `${Math.floor(seconds / 3600)}小时${Math.floor((seconds % 3600) / 60)}分钟`;
+}
+
 function renderJobMetrics(job: ScanJobItem): string {
-  return `扫描 ${job.scanned_files} | 媒体 ${job.media_files} | 新增 ${job.indexed_files} | 更新 ${job.updated_files} | 删除 ${job.removed_files} | 去重 ${job.deduped_files}`;
+  const parts = [];
+  if (job.scanned_files > 0) parts.push(`扫描 ${job.scanned_files}`);
+  if (job.media_files > 0) parts.push(`媒体 ${job.media_files}`);
+  if (job.indexed_files > 0) parts.push(`新增 ${job.indexed_files}`);
+  if (job.updated_files > 0) parts.push(`更新 ${job.updated_files}`);
+  if (job.removed_files > 0) parts.push(`删除 ${job.removed_files}`);
+  if (job.deduped_files > 0) parts.push(`去重 ${job.deduped_files}`);
+  return parts.join(" · ") || "准备中...";
+}
+
+interface ToolStatusCardProps {
+  name: string;
+  available: boolean;
+  description: string;
+}
+
+function ToolStatusCard({ name, available, description }: ToolStatusCardProps) {
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 16,
+        padding: 16,
+        borderRadius: 12,
+        background: available ? "rgba(34, 197, 94, 0.06)" : "rgba(239, 68, 68, 0.06)",
+        border: `1px solid ${available ? "rgba(34, 197, 94, 0.15)" : "rgba(239, 68, 68, 0.15)"}`,
+        transition: "all 0.2s",
+      }}
+    >
+      <div
+        style={{
+          width: 44,
+          height: 44,
+          borderRadius: 10,
+          background: available ? "rgba(34, 197, 94, 0.1)" : "rgba(239, 68, 68, 0.1)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          fontSize: 20,
+          color: available ? "#22c55e" : "#ef4444",
+        }}
+      >
+        {available ? <CheckCircleOutlined /> : <ExclamationCircleOutlined />}
+      </div>
+      <div style={{ flex: 1 }}>
+        <div style={{ fontWeight: 600, fontSize: 14, color: "var(--text-main)", marginBottom: 2 }}>
+          {name}
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-sub)" }}>{description}</div>
+      </div>
+      <Tag color={available ? "success" : "error"}>{available ? "已就绪" : "未安装"}</Tag>
+    </div>
+  );
 }
 
 export function SettingsPage() {
@@ -117,12 +203,15 @@ export function SettingsPage() {
     if (nextScanAt <= 0) {
       return "未计划";
     }
-    return dayjs.unix(nextScanAt).format("YYYY-MM-DD HH:mm:ss");
+    const relative = dayjs.unix(nextScanAt).fromNow();
+    const absolute = dayjs.unix(nextScanAt).format("YYYY-MM-DD HH:mm");
+    return `${absolute} (${relative})`;
   }, [scanSettingQuery.data?.next_scan_at]);
 
   const hasVips = (heicQuery.data?.tools ?? []).includes("vipsthumbnail");
   const hasFfmpeg = (heicQuery.data?.tools ?? []).includes("ffmpeg");
   const hasFfprobe = (heicQuery.data?.tools ?? []).includes("ffprobe");
+
   const activeScanJob = useMemo(() => {
     return (scanJobsQuery.data ?? []).find((job) => job.status === "queued" || job.status === "running");
   }, [scanJobsQuery.data]);
@@ -181,7 +270,6 @@ export function SettingsPage() {
   const handleStartScan = useCallback(async () => {
     try {
       setStartingScan(true);
-      // Web 端仅允许按“已配置目录”发起扫描，不再支持临时目录扫描。
       await adminScan(token);
       apiMessage.success("扫描任务已创建");
       void scanJobsQuery.refetch();
@@ -197,7 +285,7 @@ export function SettingsPage() {
       try {
         setStoppingJobId(jobId);
         await stopAdminScanJob(token, jobId);
-        apiMessage.success("已发送停止请求，正在提交已扫描结果");
+        apiMessage.success("已发送停止请求");
         void scanJobsQuery.refetch();
       } catch (error) {
         handleApiError(error, "停止扫描任务失败");
@@ -212,19 +300,45 @@ export function SettingsPage() {
     <div className="admin-page-grid">
       {contextHolder}
 
-      <Card className="page-card" bordered={false}>
-        <Divider orientation="left" plain>
-          目录管理与扫描任务
-        </Divider>
-
-        <div className="page-row">
+      {/* Directory Management */}
+      <Card
+        className="page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <FolderOutlined style={{ color: "var(--primary)" }} />
+            <span>扫描目录管理</span>
+            <Badge count={rootsQuery.data?.length ?? 0} style={{ backgroundColor: "#8b5cf6" }} />
+          </div>
+        }
+      >
+        <div
+          style={{
+            display: "flex",
+            gap: 12,
+            marginBottom: 20,
+            padding: 16,
+            background: "rgba(248, 250, 252, 0.8)",
+            borderRadius: 12,
+            border: "1px dashed rgba(15, 23, 42, 0.1)",
+          }}
+        >
           <Input
             size="large"
-            placeholder="输入新的照片目录绝对路径"
+            placeholder="输入新的照片目录绝对路径，例如: /home/photos"
             value={newRootPath}
-            onChange={(event) => setNewRootPath(event.target.value)}
+            onChange={(e) => setNewRootPath(e.target.value)}
+            onPressEnter={() => void handleAddRoot()}
+            prefix={<FolderOutlined style={{ color: "var(--text-sub)" }} />}
+            style={{ flex: 1 }}
           />
-          <Button size="large" icon={<PlusOutlined />} loading={addingRoot} onClick={() => void handleAddRoot()}>
+          <Button
+            type="primary"
+            size="large"
+            icon={<PlusOutlined />}
+            loading={addingRoot}
+            onClick={() => void handleAddRoot()}
+          >
             添加目录
           </Button>
         </div>
@@ -233,17 +347,25 @@ export function SettingsPage() {
           className="roots-list"
           loading={rootsQuery.isLoading}
           dataSource={rootsQuery.data ?? []}
-          locale={{ emptyText: "暂无目录，请先添加" }}
+          locale={{
+            emptyText: (
+              <div style={{ textAlign: "center", padding: "40px 20px", color: "var(--text-sub)" }}>
+                <FolderOutlined style={{ fontSize: 48, opacity: 0.3, marginBottom: 16 }} />
+                <div>暂无扫描目录，请添加一个目录开始索引照片</div>
+              </div>
+            ),
+          }}
           renderItem={(item) => (
             <List.Item
               actions={[
                 <Popconfirm
                   key={`delete-${item.id}`}
                   title="确认移除目录？"
-                  description="移除后不会再扫描此目录"
+                  description="移除后不会再扫描此目录，但已索引的照片不会被删除"
                   onConfirm={() => void handleDeleteRoot(item.id)}
                   okText="移除"
                   cancelText="取消"
+                  okButtonProps={{ danger: true }}
                 >
                   <Button danger size="small" icon={<DeleteOutlined />}>
                     移除
@@ -251,116 +373,179 @@ export function SettingsPage() {
                 </Popconfirm>,
               ]}
             >
-              <Typography.Text ellipsis={{ tooltip: item.root_path }}>{item.root_path}</Typography.Text>
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <div
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 8,
+                    background: "rgba(59, 130, 246, 0.1)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "var(--primary)",
+                  }}
+                >
+                  <FolderOutlined />
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <Text ellipsis={{ tooltip: item.root_path }} style={{ fontWeight: 500 }}>
+                    {item.root_path}
+                  </Text>
+                  <div style={{ fontSize: 12, color: "var(--text-sub)", marginTop: 2 }}>
+                    更新于 {formatRelativeTime(item.updated_at)}
+                  </div>
+                </div>
+              </div>
             </List.Item>
           )}
         />
+      </Card>
 
-        <div className="page-row">
-          <Typography.Text type="secondary">扫描将覆盖当前已配置目录</Typography.Text>
+      {/* Scan Jobs */}
+      <Card
+        className="page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <SyncOutlined style={{ color: "var(--primary)" }} />
+            <span>扫描任务</span>
+            {activeScanJob && (
+              <Badge
+                status="processing"
+                text={
+                  <Text type="secondary" style={{ fontSize: 13 }}>
+                    {activeScanJob.status === "running" ? "正在扫描..." : "排队中..."}
+                  </Text>
+                }
+              />
+            )}
+          </div>
+        }
+        extra={
           <Button
             type="primary"
-            size="large"
-            icon={<SyncOutlined />}
+            icon={<PlayCircleOutlined />}
             loading={startingScan || Boolean(activeScanJob)}
             disabled={Boolean(activeScanJob)}
             onClick={() => void handleStartScan()}
           >
             立即扫描
           </Button>
-        </div>
-
-        <Divider orientation="left" plain>
-          定时扫描
-        </Divider>
-
-        <div className="scan-setting-row">
-          <Space size="large" wrap>
-            <Space>
-              <span className="label">启用</span>
-              <Switch checked={scanEnabledDraft} onChange={setScanEnabledDraft} />
-            </Space>
-            <Space>
-              <span className="label">间隔（秒）</span>
-              <InputNumber
-                min={60}
-                max={86400}
-                step={60}
-                value={scanIntervalDraft}
-                onChange={(value) => setScanIntervalDraft(Number(value) || 60)}
-              />
-            </Space>
-            <Button loading={savingScanSettings} onClick={() => void handleSaveScanSettings()}>
-              保存设置
-            </Button>
-          </Space>
-          <Typography.Text type="secondary">下次扫描时间：{nextScanText}</Typography.Text>
-        </div>
-
+        }
+      >
         {activeScanJob ? (
           <Alert
             showIcon
             type="info"
-            className="scan-job-alert"
+            style={{ marginBottom: 20, borderRadius: 12 }}
             message={
-              activeScanJob.stop_requested
-                ? `任务 ${activeScanJob.job_id} 正在停止`
-                : `任务 ${activeScanJob.job_id} 正在执行`
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <SyncOutlined spin />
+                <span>
+                  任务 {activeScanJob.job_id.slice(0, 8)}...
+                  {activeScanJob.stop_requested ? " 正在停止" : " 正在执行"}
+                </span>
+              </div>
             }
             description={
-              <div className="scan-job-description">
-                <div>{renderJobMetrics(activeScanJob)}</div>
-                <Typography.Text type="secondary" ellipsis={{ tooltip: activeScanJob.current_file ?? "" }}>
-                  当前文件：
-                  {activeScanJob.current_file ??
-                    (activeScanJob.stop_requested ? "正在收尾提交..." : "准备中...")}
-                </Typography.Text>
-                <Space>
+              <div style={{ marginTop: 8 }}>
+                <div style={{ marginBottom: 8 }}>{renderJobMetrics(activeScanJob)}</div>
+                <Text type="secondary" ellipsis={{ tooltip: activeScanJob.current_file ?? "" }}>
+                  当前: {activeScanJob.current_file ?? (activeScanJob.stop_requested ? "正在收尾..." : "准备中...")}
+                </Text>
+                <div style={{ marginTop: 12 }}>
                   <Button
                     danger
                     icon={<StopOutlined />}
                     loading={stoppingJobId === activeScanJob.job_id}
                     disabled={activeScanJob.stop_requested}
                     onClick={() => void handleStopScan(activeScanJob.job_id)}
+                    size="small"
                   >
                     停止任务
                   </Button>
-                  {activeScanJob.stop_requested && <Tag color="warning">已请求停止</Tag>}
-                </Space>
+                  {activeScanJob.stop_requested && (
+                    <Tag color="warning" style={{ marginLeft: 8 }}>
+                      已请求停止
+                    </Tag>
+                  )}
+                </div>
               </div>
             }
           />
         ) : (
-          <Typography.Text type="secondary">当前无运行中的扫描任务</Typography.Text>
+          <div
+            style={{
+              padding: 24,
+              textAlign: "center",
+              background: "rgba(248, 250, 252, 0.8)",
+              borderRadius: 12,
+              color: "var(--text-sub)",
+              marginBottom: 20,
+            }}
+          >
+            <CheckCircleOutlined style={{ fontSize: 32, color: "#22c55e", marginBottom: 12 }} />
+            <div>当前没有运行中的扫描任务</div>
+          </div>
         )}
 
         <List
           className="scan-jobs-list"
           loading={scanJobsQuery.isLoading}
-          dataSource={scanJobsQuery.data ?? []}
-          locale={{ emptyText: "暂无扫描任务" }}
+          dataSource={scanJobsQuery.data?.slice(0, 10) ?? []}
+          locale={{ emptyText: "暂无扫描任务记录" }}
           renderItem={(item) => {
             const status = SCAN_STATUS_MAP[item.status] ?? {
               color: "default",
               label: item.status,
+              icon: null,
             };
+            const duration =
+              item.started_at && item.finished_at ? item.finished_at - item.started_at : null;
+
             return (
               <List.Item>
-                <div className="scan-job-item">
-                  <Space size={8} wrap>
-                    <Typography.Text code>{item.job_id}</Typography.Text>
-                    <Tag color={status.color}>{status.label}</Tag>
-                    <Tag>{item.trigger === "manual" ? "手动" : "定时"}</Tag>
-                    {item.stop_requested && <Tag color="warning">已请求停止</Tag>}
-                  </Space>
+                <div style={{ width: "100%" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8 }}>
+                    <Tag color={status.color} icon={status.icon}>
+                      {status.label}
+                    </Tag>
+                    <Text code style={{ fontSize: 12 }}>
+                      {item.job_id.slice(0, 8)}
+                    </Text>
+                    <Tag color={item.trigger === "manual" ? "blue" : "purple"}>
+                      {item.trigger === "manual" ? "手动" : "定时"}
+                    </Tag>
+                    {item.stop_requested && <Tag color="warning">已停止</Tag>}
+                    <Text type="secondary" style={{ marginLeft: "auto", fontSize: 12 }}>
+                      {formatRelativeTime(item.queued_at)}
+                    </Text>
+                  </div>
 
-                  <Typography.Text type="secondary">{renderJobMetrics(item)}</Typography.Text>
+                  <div style={{ fontSize: 13, color: "var(--text-sub)", marginBottom: 4 }}>
+                    {renderJobMetrics(item)}
+                  </div>
 
-                  <Typography.Text type="secondary">
-                    开始：{formatDateTime(item.started_at)}，结束：{formatDateTime(item.finished_at)}
-                  </Typography.Text>
+                  <div style={{ fontSize: 12, color: "var(--text-sub)", opacity: 0.8 }}>
+                    {item.started_at ? (
+                      <>
+                        开始: {formatDateTime(item.started_at)}
+                        {duration !== null && ` · 耗时 ${formatDuration(duration)}`}
+                      </>
+                    ) : (
+                      "等待开始..."
+                    )}
+                  </div>
 
-                  {item.error_message && <Typography.Text type="danger">{item.error_message}</Typography.Text>}
+                  {item.error_message && (
+                    <Alert
+                      type="error"
+                      showIcon
+                      message={item.error_message}
+                      style={{ marginTop: 8, fontSize: 12 }}
+                    />
+                  )}
                 </div>
               </List.Item>
             );
@@ -368,46 +553,117 @@ export function SettingsPage() {
         />
       </Card>
 
-      <Card className="page-card" bordered={false}>
-        <Divider orientation="left" plain>
-          工具环境检测
-        </Divider>
+      {/* Auto Scan Settings */}
+      <Card
+        className="page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ClockCircleOutlined style={{ color: "var(--primary)" }} />
+            <span>定时扫描</span>
+          </div>
+        }
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 24,
+            flexWrap: "wrap",
+            padding: 16,
+            background: "rgba(248, 250, 252, 0.8)",
+            borderRadius: 12,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <Switch
+              checked={scanEnabledDraft}
+              onChange={setScanEnabledDraft}
+              checkedChildren="开启"
+              unCheckedChildren="关闭"
+            />
+            <span style={{ fontWeight: 500 }}>启用定时扫描</span>
+          </div>
 
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <span style={{ color: "var(--text-sub)" }}>扫描间隔</span>
+            <InputNumber
+              min={60}
+              max={86400}
+              step={300}
+              value={scanIntervalDraft}
+              onChange={(value) => setScanIntervalDraft(Number(value) || 60)}
+              disabled={!scanEnabledDraft}
+              addonAfter="秒"
+              style={{ width: 150 }}
+            />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              ({formatDuration(scanIntervalDraft)})
+            </Text>
+          </div>
+
+          <Button
+            type="primary"
+            loading={savingScanSettings}
+            onClick={() => void handleSaveScanSettings()}
+            disabled={!scanEnabledDraft && scanEnabledDraft === scanSettingQuery.data?.enabled}
+          >
+            保存设置
+          </Button>
+        </div>
+
+        {scanEnabledDraft && (
+          <div style={{ marginTop: 16, padding: 12, background: "#eff6ff", borderRadius: 8 }}>
+            <Text type="secondary" style={{ fontSize: 13 }}>
+              <ClockCircleOutlined style={{ marginRight: 8 }} />
+              下次扫描时间: <Text strong>{nextScanText}</Text>
+            </Text>
+          </div>
+        )}
+      </Card>
+
+      {/* Tool Environment */}
+      <Card
+        className="page-card"
+        bordered={false}
+        title={
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <ToolOutlined style={{ color: "var(--primary)" }} />
+            <span>工具环境检测</span>
+          </div>
+        }
+      >
         {heicQuery.data ? (
-          <Space direction="vertical" size={10} style={{ width: "100%" }}>
-            <Alert
-              showIcon
-              type={hasVips ? "success" : "warning"}
-              message={
-                hasVips
-                  ? "vipsthumbnail 已就绪：图片缩略图能力正常"
-                  : "未检测到 vipsthumbnail：图片缩略图能力不可用"
-              }
+          <div style={{ display: "grid", gap: 12 }}>
+            <ToolStatusCard
+              name="vipsthumbnail"
+              available={hasVips}
+              description={hasVips ? "图片缩略图生成能力正常" : "未检测到，图片缩略图功能不可用"}
             />
-            <Alert
-              showIcon
-              type={hasFfmpeg ? "success" : "warning"}
-              message={
-                hasFfmpeg
-                  ? "ffmpeg 已就绪：视频预览封面生成能力正常"
-                  : "未检测到 ffmpeg：视频预览封面生成不可用"
-              }
+            <ToolStatusCard
+              name="ffmpeg"
+              available={hasFfmpeg}
+              description={hasFfmpeg ? "视频预览封面生成能力正常" : "未检测到，视频封面功能不可用"}
             />
-            <Alert
-              showIcon
-              type={hasFfprobe ? "success" : "warning"}
-              message={
-                hasFfprobe
-                  ? "ffprobe 已就绪：视频元信息提取能力正常"
-                  : "未检测到 ffprobe：视频时长/编码等元信息提取不可用"
-              }
+            <ToolStatusCard
+              name="ffprobe"
+              available={hasFfprobe}
+              description={hasFfprobe ? "视频元信息提取能力正常" : "未检测到，视频信息功能不可用"}
             />
-            <Typography.Text type="secondary">
-              已检测工具：{heicQuery.data.tools.join(", ") || "无"}
-            </Typography.Text>
-          </Space>
+
+            {heicQuery.data.tools.length > 0 && (
+              <div style={{ marginTop: 8, padding: 12, background: "rgba(248, 250, 252, 0.8)", borderRadius: 8 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  已检测工具: {heicQuery.data.tools.join(", ")}
+                </Text>
+              </div>
+            )}
+          </div>
         ) : (
-          <Typography.Text type="secondary">正在检测工具环境...</Typography.Text>
+          <div style={{ textAlign: "center", padding: 40, color: "var(--text-sub)" }}>
+            <SyncOutlined spin style={{ fontSize: 24, marginBottom: 12 }} />
+            <div>正在检测工具环境...</div>
+          </div>
         )}
       </Card>
     </div>

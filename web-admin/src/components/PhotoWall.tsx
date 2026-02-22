@@ -1,46 +1,61 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { Tag } from "antd";
+import {
+  FileImageOutlined,
+  VideoCameraOutlined,
+} from "@ant-design/icons";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 
 import type { PhotoGroupMode, PhotoItem } from "../types";
-import { getGroupMeta } from "../utils/grouping";
+import { formatPhotoTime, getGroupMeta } from "../utils/grouping";
 import { PhotoCard } from "./PhotoCard";
 
 interface PhotoWallProps {
-  photos: PhotoItem[]; // 全量已加载图片
-  groupMode: PhotoGroupMode; // 当前分组模式
+  photos: PhotoItem[];
+  groupMode: PhotoGroupMode;
+  viewMode?: "grid" | "list";
   buildPreviewUrl: (path: string, size?: "thumb" | "viewer") => string;
   buildRawUrl: (path: string) => string;
   onOpenPhoto: (index: number) => void;
-  hasNextPage: boolean; // 是否还有下一页
-  isFetchingNextPage: boolean; // 是否正在拉取下一页
-  onLoadMore: () => void; // 拉取下一页回调
+  hasNextPage: boolean;
+  isFetchingNextPage: boolean;
+  onLoadMore: () => void;
 }
 
 const OVERSCAN_ROWS = 6;
 const MARKER_HEIGHT = 34;
 
 interface RowMarker {
-  key: string; // 分组唯一键
-  label: string; // 分组显示文案
+  key: string;
+  label: string;
 }
 
 interface WallRow {
-  key: string; // 行唯一键
-  itemIndices: number[]; // 行内图片索引列表
-  marker: RowMarker | null; // 仅首行展示分组时间节点
-  size: number; // 虚拟行估算高度（含底部 gap）
+  key: string;
+  itemIndices: number[];
+  marker: RowMarker | null;
+  size: number;
 }
 
 interface TimelineMarker {
-  key: string; // 与分组键保持一致
-  label: string; // 时间文本
-  offset: number; // 在虚拟列表中的滚动偏移
-  ratio: number; // 在总高度中的比例位置
+  key: string;
+  label: string;
+  offset: number;
+  ratio: number;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
 }
 
 function PhotoWallImpl({
   photos,
   groupMode,
+  viewMode = "grid",
   buildPreviewUrl,
   buildRawUrl,
   onOpenPhoto,
@@ -55,7 +70,7 @@ function PhotoWallImpl({
   const [viewportHeight, setViewportHeight] = useState(0);
   const [hoveredTimelineKey, setHoveredTimelineKey] = useState<string | null>(null);
 
-  // 监听容器宽度，驱动网格列数计算
+  // Listen for container width changes
   useEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) {
@@ -75,8 +90,9 @@ function PhotoWallImpl({
     };
   }, []);
 
-  const gap = containerWidth > 0 && containerWidth < 640 ? 10 : 12;
-  const minCardWidth = containerWidth > 0 && containerWidth < 640 ? 140 : 190;
+  // Grid configuration
+  const gap = containerWidth > 0 && containerWidth < 640 ? 12 : 16;
+  const minCardWidth = containerWidth > 0 && containerWidth < 640 ? 140 : 180;
   const columnCount = Math.max(1, Math.floor((Math.max(containerWidth, minCardWidth) + gap) / (minCardWidth + gap)));
 
   const cardWidth = useMemo(() => {
@@ -86,16 +102,49 @@ function PhotoWallImpl({
     return (containerWidth - gap * (columnCount - 1)) / columnCount;
   }, [columnCount, containerWidth, gap, minCardWidth]);
 
-  const metaHeight = groupMode === "none" ? 58 : 76;
+  const metaHeight = groupMode === "none" ? 64 : 82;
   const rowHeight = Math.round(cardWidth * 0.75 + metaHeight + 2);
   const markerHeight = groupMode === "none" ? 0 : MARKER_HEIGHT;
-  const fallbackRowSize = rowHeight + gap;
+  const listItemHeight = 72;
+  const fallbackRowSize = viewMode === "list" ? listItemHeight + gap : rowHeight + gap;
 
   const rows = useMemo<WallRow[]>(() => {
     if (photos.length === 0) {
       return [];
     }
 
+    if (viewMode === "list") {
+      // List view: each row is a single photo
+      const nextRows: WallRow[] = [];
+      let currentGroupKey = "";
+
+      for (let index = 0; index < photos.length; index++) {
+        const item = photos[index];
+        if (!item) continue;
+        const groupMeta = getGroupMeta(groupMode, item.modified_ts);
+        const isNewGroup = groupMeta.key !== currentGroupKey;
+
+        if (isNewGroup && groupMode !== "none") {
+          currentGroupKey = groupMeta.key;
+          nextRows.push({
+            key: `marker-${groupMeta.key}`,
+            itemIndices: [],
+            marker: { key: groupMeta.key, label: groupMeta.label },
+            size: markerHeight,
+          });
+        }
+
+        nextRows.push({
+          key: `item-${item.id}`,
+          itemIndices: [index],
+          marker: null,
+          size: listItemHeight,
+        });
+      }
+      return nextRows;
+    }
+
+    // Grid view
     const nextRows: WallRow[] = [];
     let currentGroupKey = "";
     let currentItemIndices: number[] = [];
@@ -117,6 +166,7 @@ function PhotoWallImpl({
     };
 
     for (const [index, item] of photos.entries()) {
+      if (!item) continue;
       const groupMeta = getGroupMeta(groupMode, item.modified_ts);
       const isNewGroup = groupMeta.key !== currentGroupKey;
 
@@ -139,7 +189,7 @@ function PhotoWallImpl({
 
     pushRow();
     return nextRows;
-  }, [columnCount, gap, groupMode, markerHeight, photos, rowHeight]);
+  }, [columnCount, gap, groupMode, listItemHeight, markerHeight, photos, rowHeight, viewMode]);
 
   const rowCount = rows.length;
 
@@ -271,7 +321,7 @@ function PhotoWallImpl({
     [findNearestMarker, scrollToMarker]
   );
 
-  // 行高估算变化时，通知虚拟列表重新测量
+  // Notify virtualizer when row heights change
   useEffect(() => {
     rowVirtualizer.measure();
   }, [rowVirtualizer, rows]);
@@ -308,9 +358,157 @@ function PhotoWallImpl({
       return false;
     }
     const totalHeight = rowVirtualizer.getTotalSize();
-    const threshold = Math.max(120, rowHeight);
+    const threshold = Math.max(120, viewMode === "list" ? listItemHeight : rowHeight);
     return scrollTop + viewportHeight >= totalHeight - threshold;
-  }, [hasNextPage, isFetchingNextPage, rowHeight, rowVirtualizer, scrollTop, viewportHeight]);
+  }, [hasNextPage, isFetchingNextPage, listItemHeight, rowHeight, rowVirtualizer, scrollTop, viewportHeight, viewMode]);
+
+  const renderListRow = (row: WallRow, style: React.CSSProperties) => {
+    if (row.marker) {
+      return (
+        <div
+          key={row.key}
+          className="photo-group-marker"
+          style={{ ...style, position: "absolute", left: 0, right: 0 }}
+          title={row.marker.label}
+        >
+          <span className="photo-group-marker-dot" />
+          <span>{row.marker.label}</span>
+        </div>
+      );
+    }
+
+    const itemIndex = row.itemIndices[0];
+    if (itemIndex === undefined) return null;
+    const item = photos[itemIndex];
+    if (!item) return null;
+
+    const isVideo = item.media_type === "video";
+    const durationLabel = isVideo && item.duration_ms
+      ? `${Math.floor(item.duration_ms / 60000)}:${String(Math.floor((item.duration_ms % 60000) / 1000)).padStart(2, "0")}`
+      : null;
+
+    return (
+      <div
+        key={row.key}
+        className="photo-list-item"
+        style={{
+          ...style,
+          position: "absolute",
+          left: 0,
+          right: 0,
+          display: "flex",
+          alignItems: "center",
+          padding: "12px 16px",
+          gap: 16,
+          cursor: "pointer",
+          borderBottom: "1px solid rgba(15, 23, 42, 0.06)",
+          background: "white",
+          transition: "background 0.15s",
+        }}
+        onClick={() => onOpenPhoto(itemIndex)}
+        onMouseEnter={(e) => { e.currentTarget.style.background = "rgba(59, 130, 246, 0.04)"; }}
+        onMouseLeave={(e) => { e.currentTarget.style.background = "white"; }}
+      >
+        <div
+          style={{
+            width: 48,
+            height: 48,
+            borderRadius: 8,
+            overflow: "hidden",
+            background: "#f1f5f9",
+            flexShrink: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          {isVideo ? (
+            <VideoCameraOutlined style={{ fontSize: 20, color: "#8b5cf6" }} />
+          ) : (
+            <FileImageOutlined style={{ fontSize: 20, color: "#3b82f6" }} />
+          )}
+        </div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div
+            style={{
+              fontWeight: 600,
+              fontSize: 14,
+              color: "var(--text-main)",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              marginBottom: 4,
+            }}
+            title={item.file_name}
+          >
+            {item.file_name}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-sub)", display: "flex", gap: 12 }}>
+            <span>{formatPhotoTime(item.modified_ts)}</span>
+            <span>{formatFileSize(item.file_size)}</span>
+            {item.width && item.height && (
+              <span>{item.width} × {item.height}</span>
+            )}
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {isVideo && durationLabel && (
+            <Tag color="purple" style={{ margin: 0 }}>{durationLabel}</Tag>
+          )}
+          <Tag color={isVideo ? "purple" : "blue"} style={{ margin: 0 }}>
+            {isVideo ? "视频" : "图片"}
+          </Tag>
+        </div>
+      </div>
+    );
+  };
+
+  const renderGridRow = (row: WallRow, style: React.CSSProperties) => {
+    const visualHeight = row.size - gap;
+
+    return (
+      <div
+        key={row.key}
+        className="photo-grid-row"
+        style={{
+          ...style,
+          height: visualHeight,
+        }}
+      >
+        {row.marker && (
+          <div className="photo-group-marker" title={row.marker.label}>
+            <span className="photo-group-marker-dot" />
+            <span>{row.marker.label}</span>
+          </div>
+        )}
+        <div
+          className="photo-grid-row-cards"
+          style={{
+            gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
+            columnGap: `${gap}px`,
+          }}
+        >
+          {row.itemIndices.map((itemIndex) => {
+            const item = photos[itemIndex];
+            if (!item) {
+              return null;
+            }
+            return (
+              <PhotoCard
+                key={item.id}
+                item={item}
+                index={itemIndex}
+                groupLabel={null}
+                buildPreviewUrl={buildPreviewUrl}
+                buildRawUrl={buildRawUrl}
+                onOpen={onOpenPhoto}
+              />
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   if (photos.length === 0) {
     return <div className="photo-empty">暂无媒体文件，先执行一次目录扫描。</div>;
@@ -318,7 +516,11 @@ function PhotoWallImpl({
 
   return (
     <div className="photo-wall" ref={wrapperRef}>
-      <div className="photo-wall-viewport" ref={viewportRef}>
+      <div
+        className="photo-wall-viewport"
+        ref={viewportRef}
+        style={viewMode === "list" ? { padding: 0, background: "white" } : undefined}
+      >
         <div
           className="photo-wall-inner"
           style={{
@@ -330,50 +532,14 @@ function PhotoWallImpl({
             if (!rowMeta) {
               return null;
             }
-            const visualHeight = rowMeta.size - gap;
 
-            return (
-              <div
-                key={row.key}
-                className="photo-grid-row"
-                style={{
+            return viewMode === "list"
+              ? renderListRow(rowMeta, {
                   transform: `translateY(${row.start}px)`,
-                  height: visualHeight,
-                }}
-              >
-                {rowMeta.marker && (
-                  <div className="photo-group-marker" title={rowMeta.marker.label}>
-                    <span className="photo-group-marker-dot" />
-                    <span>{rowMeta.marker.label}</span>
-                  </div>
-                )}
-                <div
-                  className="photo-grid-row-cards"
-                  style={{
-                    gridTemplateColumns: `repeat(${columnCount}, minmax(0, 1fr))`,
-                    columnGap: `${gap}px`,
-                  }}
-                >
-                  {rowMeta.itemIndices.map((itemIndex) => {
-                    const item = photos[itemIndex];
-                    if (!item) {
-                      return null;
-                    }
-                    return (
-                      <PhotoCard
-                        key={item.id}
-                        item={item}
-                        index={itemIndex}
-                        groupLabel={null}
-                        buildPreviewUrl={buildPreviewUrl}
-                        buildRawUrl={buildRawUrl}
-                        onOpen={onOpenPhoto}
-                      />
-                    );
-                  })}
-                </div>
-              </div>
-            );
+                })
+              : renderGridRow(rowMeta, {
+                  transform: `translateY(${row.start}px)`,
+                });
           })}
         </div>
       </div>
@@ -384,7 +550,7 @@ function PhotoWallImpl({
         </div>
       )}
 
-      {timelineMarkers.length > 0 && (
+      {timelineMarkers.length > 0 && viewMode === "grid" && (
         <div className="photo-date-progress">
           <div
             className="photo-date-rail"

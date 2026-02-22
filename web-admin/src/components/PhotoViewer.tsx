@@ -1,4 +1,4 @@
-import { Button, Modal, Space } from "antd";
+import { Button, Modal, Space, Tag, Tooltip } from "antd";
 import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
@@ -6,15 +6,19 @@ import {
   MinusOutlined,
   PlusOutlined,
   ReloadOutlined,
+  CloseOutlined,
+  InfoCircleOutlined,
+  PictureOutlined,
+  VideoCameraOutlined,
 } from "@ant-design/icons";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { PhotoItem } from "../types";
 
 interface PhotoViewerProps {
-  open: boolean; // 弹层是否显示
-  index: number; // 当前展示图片索引
-  photos: PhotoItem[]; // 已加载图片数据
+  open: boolean;
+  index: number;
+  photos: PhotoItem[];
   buildPreviewUrl: (path: string, size?: "thumb" | "viewer") => string;
   buildRawUrl: (path: string) => string;
   onClose: () => void;
@@ -23,6 +27,25 @@ interface PhotoViewerProps {
 
 function clampZoom(nextZoom: number): number {
   return Math.max(0.5, Math.min(4, nextZoom));
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes === 0) return "0 B";
+  const k = 1024;
+  const sizes = ["B", "KB", "MB", "GB"];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
+}
+
+function formatDateTime(ts: number): string {
+  const date = new Date(ts * 1000);
+  return date.toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 export function PhotoViewer({
@@ -36,16 +59,20 @@ export function PhotoViewer({
 }: PhotoViewerProps) {
   const [zoom, setZoom] = useState(1);
   const [useRaw, setUseRaw] = useState(false);
+  const [showInfo, setShowInfo] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
 
   const photo = photos[index];
   const isVideo = photo?.media_type === "video";
+
   const previewUrl = useMemo(() => {
     if (!photo) {
       return "";
     }
     return buildPreviewUrl(photo.path, "viewer");
   }, [buildPreviewUrl, photo]);
+
   const rawUrl = useMemo(() => {
     if (!photo) {
       return "";
@@ -56,6 +83,7 @@ export function PhotoViewer({
   useEffect(() => {
     setZoom(1);
     setUseRaw(false);
+    setShowInfo(false);
   }, [index, open]);
 
   useEffect(() => {
@@ -63,7 +91,6 @@ export function PhotoViewer({
       return;
     }
     if (videoRef.current) {
-      // 关闭弹层时强制暂停，避免隐藏后仍有音频播放。
       videoRef.current.pause();
     }
   }, [open]);
@@ -76,7 +103,6 @@ export function PhotoViewer({
     if (!video) {
       return;
     }
-    // 打开详情或切换到视频时尝试自动播放（可能受浏览器自动播放策略限制）。
     const tryPlay = () => {
       void video.play().catch(() => {});
     };
@@ -102,6 +128,14 @@ export function PhotoViewer({
         onChangeIndex(Math.min(index + 1, photos.length - 1));
       } else if (event.key === "Escape") {
         onClose();
+      } else if (event.key === "+" || event.key === "=") {
+        setZoom((v) => clampZoom(v + 0.2));
+      } else if (event.key === "-" || event.key === "_") {
+        setZoom((v) => clampZoom(v - 0.2));
+      } else if (event.key === "0") {
+        setZoom(1);
+      } else if (event.key === "i" || event.key === "I") {
+        setShowInfo((v) => !v);
       }
     };
 
@@ -116,6 +150,65 @@ export function PhotoViewer({
   const canPrev = index > 0;
   const canNext = index < photos.length - 1;
 
+  const infoPanel = showInfo && (
+    <div
+      style={{
+        position: "absolute",
+        right: 20,
+        top: 80,
+        width: 280,
+        background: "rgba(15, 23, 42, 0.95)",
+        backdropFilter: "blur(12px)",
+        borderRadius: 12,
+        padding: 16,
+        color: "#e2e8f0",
+        fontSize: 13,
+        zIndex: 100,
+        boxShadow: "0 8px 32px rgba(0, 0, 0, 0.4)",
+      }}
+    >
+      <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 12, color: "white" }}>
+        文件信息
+      </div>
+      <div style={{ display: "grid", gap: 8 }}>
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <span style={{ opacity: 0.7 }}>文件名</span>
+          <span style={{ textAlign: "right", maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis" }}>
+            {photo.file_name}
+          </span>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <span style={{ opacity: 0.7 }}>类型</span>
+          <span>{isVideo ? "视频" : "图片"}</span>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <span style={{ opacity: 0.7 }}>大小</span>
+          <span>{formatFileSize(photo.file_size)}</span>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <span style={{ opacity: 0.7 }}>修改时间</span>
+          <span>{formatDateTime(photo.modified_ts)}</span>
+        </div>
+        {photo.width && photo.height && (
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <span style={{ opacity: 0.7 }}>尺寸</span>
+            <span>{photo.width} × {photo.height}</span>
+          </div>
+        )}
+        {photo.duration_ms && (
+          <div style={{ display: "flex", justifyContent: "space-between" }}>
+            <span style={{ opacity: 0.7 }}>时长</span>
+            <span>{Math.floor(photo.duration_ms / 1000)}秒</span>
+          </div>
+        )}
+        <div style={{ display: "flex", justifyContent: "space-between" }}>
+          <span style={{ opacity: 0.7 }}>序号</span>
+          <span>{index + 1} / {photos.length}</span>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <Modal
       open={open}
@@ -129,18 +222,74 @@ export function PhotoViewer({
       width="96vw"
       className="photo-viewer-modal"
       destroyOnClose
-      title={
-        <div className="photo-viewer-title" title={photo.file_name}>
-          {photo.file_name}
-        </div>
-      }
+      closable={false}
+      styles={{
+        body: { padding: 0 },
+      }}
     >
+      {/* Header */}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "16px 20px",
+          borderBottom: "1px solid rgba(15, 23, 42, 0.08)",
+          background: "rgba(248, 250, 252, 0.8)",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
+          {isVideo ? (
+            <VideoCameraOutlined style={{ color: "#8b5cf6", fontSize: 18 }} />
+          ) : (
+            <PictureOutlined style={{ color: "#3b82f6", fontSize: 18 }} />
+          )}
+          <span
+            style={{
+              fontWeight: 600,
+              fontSize: 15,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+            title={photo.file_name}
+          >
+            {photo.file_name}
+          </span>
+          <Tag color={isVideo ? "purple" : "blue"}>
+            {index + 1} / {photos.length}
+          </Tag>
+        </div>
+
+        <Space>
+          <Tooltip title="文件信息 (I)">
+            <Button
+              icon={<InfoCircleOutlined />}
+              onClick={() => setShowInfo(!showInfo)}
+              type={showInfo ? "primary" : "default"}
+            />
+          </Tooltip>
+          <Tooltip title="关闭 (Esc)">
+            <Button icon={<CloseOutlined />} onClick={onClose} danger />
+          </Tooltip>
+        </Space>
+      </div>
+
+      {/* Toolbar */}
       <div className="photo-viewer-toolbar">
         <Space wrap>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => onChangeIndex(index - 1)} disabled={!canPrev}>
+          <Button
+            icon={<ArrowLeftOutlined />}
+            onClick={() => onChangeIndex(index - 1)}
+            disabled={!canPrev}
+          >
             上一张
           </Button>
-          <Button icon={<ArrowRightOutlined />} onClick={() => onChangeIndex(index + 1)} disabled={!canNext}>
+          <Button
+            icon={<ArrowRightOutlined />}
+            onClick={() => onChangeIndex(index + 1)}
+            disabled={!canNext}
+          >
             下一张
           </Button>
           <Button
@@ -157,19 +306,20 @@ export function PhotoViewer({
           >
             放大
           </Button>
-          <Button icon={<ReloadOutlined />} onClick={() => setZoom(1)} disabled={isVideo}>
+          <Button
+            icon={<ReloadOutlined />}
+            onClick={() => setZoom(1)}
+            disabled={isVideo}
+          >
             重置
           </Button>
-          <Button
-            icon={<DownloadOutlined />}
-            href={rawUrl}
-            download
-          >
+          <Button icon={<DownloadOutlined />} href={rawUrl} download>
             下载原文件
           </Button>
         </Space>
       </div>
 
+      {/* Stage */}
       <div
         className="photo-viewer-stage"
         onWheel={(event) => {
@@ -181,6 +331,7 @@ export function PhotoViewer({
           setZoom((v) => clampZoom(v + delta));
         }}
         onDoubleClick={() => setZoom(1)}
+        style={{ position: "relative" }}
       >
         {isVideo ? (
           <video
@@ -191,15 +342,66 @@ export function PhotoViewer({
             controls
             preload="metadata"
             playsInline
+            style={{
+              maxWidth: "100%",
+              maxHeight: "66vh",
+              borderRadius: 8,
+              background: "#000",
+            }}
           />
         ) : (
           <img
+            ref={imageRef}
             src={useRaw ? rawUrl : previewUrl}
             alt={photo.file_name}
-            style={{ transform: `scale(${zoom})` }}
+            style={{
+              maxWidth: "100%",
+              maxHeight: "66vh",
+              objectFit: "contain",
+              transform: `scale(${zoom})`,
+              borderRadius: 8,
+              cursor: zoom > 1 ? "grab" : "default",
+            }}
             onError={() => setUseRaw(true)}
+            onMouseDown={(e) => {
+              if (zoom > 1) {
+                e.currentTarget.style.cursor = "grabbing";
+              }
+            }}
+            onMouseUp={(e) => {
+              if (zoom > 1) {
+                e.currentTarget.style.cursor = "grab";
+              }
+            }}
           />
         )}
+        {infoPanel}
+      </div>
+
+      {/* Zoom indicator */}
+      {!isVideo && zoom !== 1 && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: 80,
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "rgba(15, 23, 42, 0.8)",
+            color: "white",
+            padding: "6px 16px",
+            borderRadius: 999,
+            fontSize: 13,
+            fontWeight: 500,
+          }}
+        >
+          {Math.round(zoom * 100)}%
+        </div>
+      )}
+
+      {/* Footer hint */}
+      <div className="viewer-footer-hint">
+        {photo.file_name} · {formatFileSize(photo.file_size)}
+        {photo.width && photo.height && ` · ${photo.width}×${photo.height}`}
       </div>
     </Modal>
   );
