@@ -50,6 +50,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -58,6 +59,8 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -382,8 +385,9 @@ fun ModernPhotoScreen(
         topBar = {
             GalleryTopBar(
                 currentTab = bottomTab,
-                onOpenSettings = { bottomTab = BottomTab.Settings },
-                galleryPinnedDate = galleryPinnedDate
+                galleryPinnedDate = galleryPinnedDate,
+                mediaFilter = state.mediaFilter,
+                onMediaFilterChange = { filter -> viewModel.changeMediaFilter(filter) }
             )
         },
         bottomBar = {
@@ -409,14 +413,12 @@ fun ModernPhotoScreen(
                         viewerPhotoId = photoUid
                     },
                     onGroupModeChange = { mode -> viewModel.changeGroupMode(mode) },
-                    onMediaFilterChange = { filter -> viewModel.changeMediaFilter(filter) },
                     onScanDefault = { viewModel.scanDefaultDir() },
                     onPullRefresh = { viewModel.refresh(isPullRefresh = true) },
                     onSeekDay = { day -> viewModel.seekToDay(day) },
                     onVisibleCloudRangeChange = { start, end ->
                         viewModel.ensureCloudWindowForRange(startIndex = start, endIndex = end)
-                    },
-                    mediaFilter = state.mediaFilter
+                    }
                 )
             }
 
@@ -517,9 +519,11 @@ private fun StartupLoadingScreen() {
 @Composable
 private fun GalleryTopBar(
     currentTab: BottomTab,
-    onOpenSettings: () -> Unit,
-    galleryPinnedDate: String?
+    galleryPinnedDate: String?,
+    mediaFilter: MediaFilter,
+    onMediaFilterChange: (MediaFilter) -> Unit
 ) {
+    var filterMenuExpanded by remember { mutableStateOf(false) }
     val title = when (currentTab) {
         BottomTab.Gallery -> "图库"
         BottomTab.Search -> "搜索"
@@ -537,8 +541,51 @@ private fun GalleryTopBar(
             },
             actions = {
                 if (currentTab == BottomTab.Gallery) {
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "设置")
+                    Box {
+                        IconButton(onClick = { filterMenuExpanded = true }) {
+                            Icon(Icons.Default.FilterList, contentDescription = "媒体筛选")
+                        }
+                        DropdownMenu(
+                            expanded = filterMenuExpanded,
+                            onDismissRequest = { filterMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("全部") },
+                                onClick = {
+                                    onMediaFilterChange(MediaFilter.ALL)
+                                    filterMenuExpanded = false
+                                },
+                                trailingIcon = {
+                                    if (mediaFilter == MediaFilter.ALL) {
+                                        Icon(Icons.Default.Check, contentDescription = null)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("图片") },
+                                onClick = {
+                                    onMediaFilterChange(MediaFilter.IMAGE)
+                                    filterMenuExpanded = false
+                                },
+                                trailingIcon = {
+                                    if (mediaFilter == MediaFilter.IMAGE) {
+                                        Icon(Icons.Default.Check, contentDescription = null)
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("视频") },
+                                onClick = {
+                                    onMediaFilterChange(MediaFilter.VIDEO)
+                                    filterMenuExpanded = false
+                                },
+                                trailingIcon = {
+                                    if (mediaFilter == MediaFilter.VIDEO) {
+                                        Icon(Icons.Default.Check, contentDescription = null)
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             },
@@ -612,12 +659,10 @@ private fun GalleryTabContent(
     paddingValues: PaddingValues,
     onPhotoClick: (String, Rect?) -> Unit,
     onGroupModeChange: (GroupMode) -> Unit,
-    onMediaFilterChange: (MediaFilter) -> Unit,
     onScanDefault: () -> Unit,
     onPullRefresh: () -> Unit,
     onSeekDay: (String) -> Unit,
-    onVisibleCloudRangeChange: (Long, Long) -> Unit,
-    mediaFilter: MediaFilter
+    onVisibleCloudRangeChange: (Long, Long) -> Unit
 ) {
     // 图库主体状态：用于空态/加载态/内容态的平滑过渡。
     val contentState = when {
@@ -783,14 +828,6 @@ private fun GalleryTabContent(
                     }
                 }
             }
-
-            MediaFilterSegment(
-                currentFilter = mediaFilter,
-                onFilterChange = onMediaFilterChange,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
-            )
 
             GroupModeSegment(
                 currentMode = state.groupMode,

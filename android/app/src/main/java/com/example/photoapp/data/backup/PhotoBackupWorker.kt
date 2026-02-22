@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.example.photoapp.data.local.AuthDataStore
 import com.example.photoapp.data.local.BackupDataStore
 import com.example.photoapp.data.repository.ApiException
@@ -61,15 +62,38 @@ class PhotoBackupWorker(
 
         var uploadedCount = 0
         var failedCount = 0
-        val maxUploadPerRun = 300
-        val uploadBatch = candidates.take(maxUploadPerRun)
+        var uploadedBytes = 0L
+        val startedAtMs = System.currentTimeMillis()
 
-        for (item in uploadBatch) {
+        suspend fun publishProgress(currentFile: String?) {
+            setProgress(
+                workDataOf(
+                    BackupScheduler.PROGRESS_CURRENT_FILE to (currentFile ?: ""),
+                    BackupScheduler.PROGRESS_UPLOADED_COUNT to uploadedCount,
+                    BackupScheduler.PROGRESS_TOTAL_COUNT to candidates.size,
+                    BackupScheduler.PROGRESS_FAILED_COUNT to failedCount,
+                    BackupScheduler.PROGRESS_UPLOADED_BYTES to uploadedBytes,
+                    BackupScheduler.PROGRESS_ELAPSED_MS to (System.currentTimeMillis() - startedAtMs)
+                )
+            )
+        }
+
+        publishProgress(currentFile = null)
+
+        for (item in candidates) {
+            if (isStopped) {
+                publishProgress(currentFile = null)
+                saveResult("备份已停止：成功 $uploadedCount，失败 $failedCount")
+                return androidx.work.ListenableWorker.Result.success()
+            }
+            publishProgress(currentFile = item.displayName)
             val tempFile = copyToTempFile(item)
             if (tempFile == null) {
                 failedCount += 1
+                publishProgress(currentFile = item.displayName)
                 continue
             }
+            val uploadBytes = tempFile.length().coerceAtLeast(0L)
 
             val relativePath = buildRelativePath(item.bucketName, item.displayName)
             val uploadResult = repository.backupUpload(
@@ -84,9 +108,12 @@ class PhotoBackupWorker(
             when (uploadResult) {
                 is RepoResult.Success -> {
                     uploadedCount += 1
+                    uploadedBytes += uploadBytes
                     val oldCheckpoint = checkpoints[item.checkpointKey] ?: 0L
                     if (item.modifiedTs > oldCheckpoint) {
                         checkpoints[item.checkpointKey] = item.modifiedTs
+                        // 每个成功文件都立刻写 checkpoint，确保中断后可续传。
+                        backupDataStore.updateBucketCheckpoint(item.checkpointKey, item.modifiedTs)
                     }
                 }
 
@@ -98,19 +125,17 @@ class PhotoBackupWorker(
                             System.currentTimeMillis() / 1000,
                             "备份失败：登录已失效，请重新登录"
                         )
+                        publishProgress(currentFile = item.displayName)
                         return androidx.work.ListenableWorker.Result.failure()
                     }
                 }
             }
+            publishProgress(currentFile = item.displayName)
         }
 
         backupDataStore.saveBucketCheckpoints(checkpoints)
-        val moreText = if (candidates.size > maxUploadPerRun) {
-            "，剩余 ${candidates.size - maxUploadPerRun} 个媒体待下次继续"
-        } else {
-            ""
-        }
-        saveResult("备份完成：成功 $uploadedCount，失败 $failedCount$moreText")
+        publishProgress(currentFile = null)
+        saveResult("备份完成：成功 $uploadedCount，失败 $failedCount")
         return androidx.work.ListenableWorker.Result.success()
     }
 

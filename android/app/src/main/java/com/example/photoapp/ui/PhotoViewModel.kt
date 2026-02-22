@@ -21,6 +21,7 @@ import com.example.photoapp.data.repository.ApiException
 import com.example.photoapp.data.repository.PhotoRepository
 import com.example.photoapp.data.repository.Result
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -98,6 +99,7 @@ data class PhotoUiState(
     val authToken: String? = null,
     val currentUser: AdminMeResponse? = null,
     val scanJobs: List<ScanJobItem> = emptyList(),
+    val scanStarting: Boolean = false,
     val roots: List<RootItem> = emptyList(),
     val scanSettings: ScanSettingResponse? = null,
     val backupStatus: BackupStatusResponse? = null,
@@ -106,7 +108,13 @@ data class PhotoUiState(
     val autoBackupEnabled: Boolean = false,
     val backupLastRunAt: Long? = null,
     val backupLastMessage: String = "",
-    val backupRunning: Boolean = false
+    val backupRunning: Boolean = false,
+    val backupCurrentFile: String = "",
+    val backupUploadedCount: Int = 0,
+    val backupTotalCount: Int = 0,
+    val backupFailedCount: Int = 0,
+    val backupUploadedBytes: Long = 0L,
+    val backupSpeedBytesPerSec: Long = 0L
 )
 
 /**
@@ -159,6 +167,10 @@ class PhotoViewModel(
     private var pendingCloudTotalHint: Int = 0
     // 云端窗口接口可用性：null=未知，true=可用，false=回退 legacy 分页。
     private var supportsWindowApi: Boolean? = null
+    // 备份状态轮询任务：用于设置页实时显示上传进度。
+    private var backupProgressJob: Job? = null
+    // 扫描状态轮询任务：用于设置页实时显示目录与当前任务。
+    private var scanProgressJob: Job? = null
 
     companion object {
         // 单次窗口请求上限：控制中低端机回包处理峰值，避免一次回包过大导致掉帧。
@@ -172,6 +184,8 @@ class PhotoViewModel(
         // 扩窗前轮询可见区是否已完成加载：轮询步长与最长等待时长。
         private const val WINDOW_PREFETCH_WAIT_STEP_MS = 40L
         private const val WINDOW_PREFETCH_MAX_WAIT_MS = 520L
+        // 扫描页实时刷新间隔。
+        private const val SCAN_MONITOR_INTERVAL_MS = 2_000L
     }
 
     var uiState by mutableStateOf(PhotoUiState())
@@ -183,6 +197,7 @@ class PhotoViewModel(
             restoreBackupLocalState()
             refreshBackupRunningState()
             ensurePeriodicBackupRegistration()
+            startBackupProgressMonitor()
             // 标记登录态恢复流程已完成，UI 可决定进入主界面或登录页。
             uiState = uiState.copy(authInitialized = true)
             refresh()
@@ -1224,20 +1239,65 @@ class PhotoViewModel(
     }
 
     /**
+     * 启动扫描状态轮询（目录 + 扫描任务）
+     */
+    fun startScanProgressMonitor() {
+        if (scanProgressJob?.isActive == true) return
+        scanProgressJob = viewModelScope.launch {
+            while (isActive) {
+                if (uiState.isLoggedIn) {
+                    refreshScanOverviewSilently()
+                } else {
+                    uiState = uiState.copy(
+                        scanJobs = emptyList(),
+                        roots = emptyList()
+                    )
+                }
+                delay(SCAN_MONITOR_INTERVAL_MS)
+            }
+        }
+    }
+
+    /**
+     * 停止扫描状态轮询
+     */
+    fun stopScanProgressMonitor() {
+        scanProgressJob?.cancel()
+        scanProgressJob = null
+    }
+
+    /**
      * 开始扫描任务
      */
     fun startScan(rootPath: String? = null) {
+        if (uiState.scanStarting) {
+            uiState = uiState.copy(message = "扫描任务启动中，请稍候")
+            return
+        }
+        val requestedRoot = rootPath?.trim()?.takeIf { it.isNotEmpty() }
+        val hasConflict = uiState.scanJobs.any { existing ->
+            existing.isActive() && isScanRootConflict(existing.rootPath, requestedRoot)
+        }
+        if (hasConflict) {
+            uiState = uiState.copy(message = "该目录已有扫描任务在执行，请勿重复启动")
+            return
+        }
+
         val token = requireAuthToken() ?: return
         viewModelScope.launch {
-            uiState = uiState.copy(message = "正在启动扫描任务...")
+            uiState = uiState.copy(
+                scanStarting = true,
+                message = "正在启动扫描任务..."
+            )
             when (val result = repository.adminScan(token, rootPath)) {
                 is Result.Success -> {
                     uiState = uiState.copy(
-                        message = "扫描任务已启动: ${result.data.jobId}",
+                        scanStarting = false,
                         scanJobs = listOf(result.data) + uiState.scanJobs
                     )
                 }
                 is Result.Error -> {
+                    uiState = uiState.copy(scanStarting = false)
                     handleAdminError("启动扫描失败", result.exception)
                 }
             }
@@ -1438,10 +1498,36 @@ class PhotoViewModel(
 
         BackupScheduler.enqueueManualBackup(app)
         uiState = uiState.copy(
-            message = "已加入备份队列，稍后会在后台执行",
-            backupRunning = true
+            backupRunning = true,
+            backupCurrentFile = "",
+            backupUploadedCount = 0,
+            backupTotalCount = 0,
+            backupFailedCount = 0,
+            backupUploadedBytes = 0L,
+            backupSpeedBytesPerSec = 0L
         )
         viewModelScope.launch {
+            refreshBackupRunningState()
+        }
+    }
+
+    fun stopBackupNow() {
+        val app = getApplication<Application>()
+        if (!uiState.isLoggedIn) {
+            uiState = uiState.copy(message = "请先登录后再操作备份")
+            return
+        }
+        BackupScheduler.stopBackupNow(
+            context = app,
+            keepPeriodicSchedule = uiState.autoBackupEnabled
+        )
+        uiState = uiState.copy(
+            message = "已请求停止备份任务",
+            backupRunning = false
+        )
+        viewModelScope.launch {
+            // 给 WorkManager 一点时间同步状态。
+            delay(300L)
             refreshBackupRunningState()
         }
     }
@@ -1465,6 +1551,7 @@ class PhotoViewModel(
             authDataStore.clearAuth()
             BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
         }
+        stopScanProgressMonitor()
         galleryRebuildJob?.cancel()
         pendingCloudTotalHint = 0
         cloudPhotoCache.clear()
@@ -1507,10 +1594,17 @@ class PhotoViewModel(
             albumNextPage = 1,
             albumHasMore = true,
             scanJobs = emptyList(),
+            scanStarting = false,
             roots = emptyList(),
             scanSettings = null,
             backupStatus = null,
             backupRunning = false,
+            backupCurrentFile = "",
+            backupUploadedCount = 0,
+            backupTotalCount = 0,
+            backupFailedCount = 0,
+            backupUploadedBytes = 0L,
+            backupSpeedBytesPerSec = 0L,
             message = "已退出登录"
         )
         refresh()
@@ -1554,8 +1648,38 @@ class PhotoViewModel(
 
     private suspend fun refreshBackupRunningState() {
         val app = getApplication<Application>()
-        val running = BackupScheduler.isBackupRunning(app)
-        uiState = uiState.copy(backupRunning = running)
+        val snapshot = BackupScheduler.getBackupProgressSnapshot(app)
+        uiState = uiState.copy(
+            backupRunning = snapshot.running,
+            backupCurrentFile = snapshot.currentFile.orEmpty(),
+            backupUploadedCount = snapshot.uploadedCount,
+            backupTotalCount = snapshot.totalCount,
+            backupFailedCount = snapshot.failedCount,
+            backupUploadedBytes = snapshot.uploadedBytes,
+            backupSpeedBytesPerSec = snapshot.speedBytesPerSec
+        )
+    }
+
+    private fun startBackupProgressMonitor() {
+        backupProgressJob?.cancel()
+        backupProgressJob = viewModelScope.launch {
+            while (true) {
+                if (uiState.isLoggedIn) {
+                    refreshBackupRunningState()
+                } else {
+                    uiState = uiState.copy(
+                        backupRunning = false,
+                        backupCurrentFile = "",
+                        backupUploadedCount = 0,
+                        backupTotalCount = 0,
+                        backupFailedCount = 0,
+                        backupUploadedBytes = 0L,
+                        backupSpeedBytesPerSec = 0L
+                    )
+                }
+                delay(900L)
+            }
+        }
     }
 
     private suspend fun ensurePeriodicBackupRegistration() {
@@ -2358,6 +2482,7 @@ class PhotoViewModel(
     private suspend fun clearAuthState(message: String) {
         authDataStore.clearAuth()
         BackupScheduler.setPeriodicBackupEnabled(getApplication(), false)
+        stopScanProgressMonitor()
         galleryRebuildJob?.cancel()
         pendingCloudTotalHint = 0
         cloudPhotoCache.clear()
@@ -2402,12 +2527,60 @@ class PhotoViewModel(
             albumNextPage = 1,
             albumHasMore = true,
             scanJobs = emptyList(),
+            scanStarting = false,
             roots = emptyList(),
             scanSettings = null,
             backupStatus = null,
             backupRunning = false,
+            backupCurrentFile = "",
+            backupUploadedCount = 0,
+            backupTotalCount = 0,
+            backupFailedCount = 0,
+            backupUploadedBytes = 0L,
+            backupSpeedBytesPerSec = 0L,
             message = message
         )
+    }
+
+    /**
+     * 静默刷新扫描概览，避免实时轮询时频繁弹错误提示。
+     */
+    private suspend fun refreshScanOverviewSilently() {
+        val token = uiState.authToken ?: return
+
+        when (val rootsResult = repository.listRoots(token)) {
+            is Result.Success -> {
+                uiState = uiState.copy(roots = rootsResult.data)
+            }
+
+            is Result.Error -> {
+                if (rootsResult.exception is ApiException.Unauthorized) {
+                    clearAuthState("登录状态已失效，请重新登录")
+                    return
+                }
+            }
+        }
+
+        when (val jobsResult = repository.listScanJobs(token)) {
+            is Result.Success -> {
+                uiState = uiState.copy(scanJobs = jobsResult.data)
+            }
+
+            is Result.Error -> {
+                if (jobsResult.exception is ApiException.Unauthorized) {
+                    clearAuthState("登录状态已失效，请重新登录")
+                }
+            }
+        }
+    }
+
+    private fun isScanRootConflict(existingRoot: String?, requestRoot: String?): Boolean {
+        // null 表示按“所有目录”扫描，与任意目录任务都冲突。
+        return when {
+            existingRoot.isNullOrBlank() -> true
+            requestRoot.isNullOrBlank() -> true
+            else -> existingRoot == requestRoot
+        }
     }
 
     /**

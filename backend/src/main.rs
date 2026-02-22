@@ -2287,6 +2287,18 @@ fn prune_scan_jobs(runtime: &mut ScanRuntime) {
     }
 }
 
+fn is_scan_job_active(job: &ScanJobItem) -> bool {
+    job.status == "queued" || job.status == "running"
+}
+
+fn scan_root_conflicts(existing_root: Option<&str>, request_root: Option<&str>) -> bool {
+    match (existing_root, request_root) {
+        // None 表示“按用户所有目录扫描”，与任意目录任务都冲突。
+        (None, _) | (_, None) => true,
+        (Some(existing), Some(request)) => existing == request,
+    }
+}
+
 async fn start_scan_job_for_user(
     state: &AppState,
     user_id: i64,
@@ -2298,9 +2310,17 @@ async fn start_scan_job_for_user(
         return Err((StatusCode::BAD_REQUEST, "没有可扫描目录".to_string()));
     }
 
-    let root_path = override_root
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    // 任务展示路径统一使用规范化绝对路径，避免同一目录不同写法导致漏判。
+    let root_path = override_root.as_ref().and_then(|value| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            targets
+                .first()
+                .map(|target| target.root_path.to_string_lossy().to_string())
+        }
+    });
     let job_id = new_scan_job_id(state, user_id);
     let queued_at = now_ts();
     let job = ScanJobItem {
@@ -2324,17 +2344,41 @@ async fn start_scan_job_for_user(
         error_message: None,
     };
 
+    enum InsertScanJobResult {
+        Inserted,
+        RootConflict,
+        UserBusy,
+    }
+
     let inserted = with_scan_runtime(state, |runtime| {
+        let has_same_root_job = runtime.jobs.values().any(|existing| {
+            existing.user_id == user_id
+                && is_scan_job_active(existing)
+                && scan_root_conflicts(existing.root_path.as_deref(), job.root_path.as_deref())
+        });
+        if has_same_root_job {
+            return InsertScanJobResult::RootConflict;
+        }
+
         if runtime.running_users.contains(&user_id) {
-            return false;
+            return InsertScanJobResult::UserBusy;
         }
         runtime.running_users.insert(user_id);
         runtime.jobs.insert(job_id.clone(), job.clone());
         prune_scan_jobs(runtime);
-        true
+        InsertScanJobResult::Inserted
     });
-    if !inserted {
-        return Err((StatusCode::CONFLICT, "已有扫描任务正在执行".to_string()));
+    match inserted {
+        InsertScanJobResult::Inserted => {}
+        InsertScanJobResult::RootConflict => {
+            return Err((
+                StatusCode::CONFLICT,
+                "该目录已有扫描任务在执行，请勿重复启动".to_string(),
+            ));
+        }
+        InsertScanJobResult::UserBusy => {
+            return Err((StatusCode::CONFLICT, "已有扫描任务正在执行".to_string()));
+        }
     }
 
     let state_clone = state.clone();
