@@ -140,8 +140,8 @@ import com.example.photoapp.ui.components.ActionButton
 import com.example.photoapp.ui.components.EmptyState
 import com.example.photoapp.ui.components.ImmersivePhotoViewer
 import com.example.photoapp.ui.components.LoadingIndicator
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -175,6 +175,8 @@ private const val LocalThumbCacheMaxKb = 24 * 1024 // 24MB
 private const val ThumbLogTag = "GalleryThumb"
 private const val ThumbNetworkResumeDelayMs = 160L
 private const val LocalThumbOversampleFactor = 1.35f
+// 系统缩略图最低可接受清晰度比例，过低则回退到 Coil 精确解码。
+private const val LocalThumbMinAcceptRatio = 0.85f
 private const val GalleryDefaultColumns = 3
 private const val GalleryMinColumns = 1
 private const val GalleryMaxColumns = 5
@@ -195,7 +197,7 @@ private fun buildPhotoReadPermissions(): Array<String> {
 }
 
 private object LocalThumbCache {
-    // 本地缩略图内存缓存：避免快速滚动时重复 loadThumbnail。
+    // 本地缩略图内存缓存：减少快速滑动时重复解码。
     private val cache = object : LruCache<String, Bitmap>(LocalThumbCacheMaxKb) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
     }
@@ -1960,16 +1962,20 @@ private fun GalleryPhotoCell(
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
-    // 云端缩略图请求基线：维持原尺寸，控制网络与解码压力。
+    // 云端缩略图基线尺寸：控制网络与解码压力。
     val cloudThumbSizePx = with(density) { 118.dp.roundToPx() }
-    // 本地缩略图按实际格子尺寸动态取样，避免固定 118dp 被放大后发糊。
-    var measuredCellMaxEdgePx by remember { mutableIntStateOf(cloudThumbSizePx) }
-    val localThumbSizePx = max(
-        cloudThumbSizePx,
-        (measuredCellMaxEdgePx * LocalThumbOversampleFactor).roundToInt()
-    )
+    // 本地缩略图按格子尺寸动态取样，不再受固定 118dp 限制。
+    var measuredCellMaxEdgePx by remember { mutableIntStateOf(1) }
+    val localThumbSizePx = (measuredCellMaxEdgePx * LocalThumbOversampleFactor)
+        .roundToInt()
+        .coerceAtLeast(1)
     val localUri = photo.localUri
     val isVideo = isVideoMedia(photo.mediaType)
+    val localAspectRatio = if ((photo.width ?: 0) > 0 && (photo.height ?: 0) > 0) {
+        photo.width!!.toFloat() / photo.height!!.toFloat()
+    } else {
+        null
+    }
     val cloudModelData = photo.cloudPath?.let { path ->
         ApiConfig.buildPreviewUrl(path = path, size = "thumb", token = adminToken)
     }
@@ -2066,7 +2072,7 @@ private fun GalleryPhotoCell(
             .onGloballyPositioned { coordinates ->
                 cellCoordinates = coordinates
                 val edge = max(coordinates.size.width, coordinates.size.height)
-                    .coerceAtLeast(cloudThumbSizePx)
+                    .coerceAtLeast(1)
                 if (edge != measuredCellMaxEdgePx) {
                     measuredCellMaxEdgePx = edge
                 }
@@ -2096,6 +2102,7 @@ private fun GalleryPhotoCell(
                     context = context,
                     localUri = localUri,
                     thumbSizePx = localThumbSizePx,
+                    aspectRatio = localAspectRatio,
                     contentDescription = photo.fileName,
                     isScrolling = isScrolling
                 )
@@ -2243,28 +2250,39 @@ private fun LocalThumbnailImage(
     context: android.content.Context,
     localUri: String,
     thumbSizePx: Int,
+    aspectRatio: Float? = null,
     contentDescription: String,
     isScrolling: Boolean = false
 ) {
-    val cacheKey = remember(localUri, thumbSizePx) { "$localUri@$thumbSizePx" }
+    val requestSize = remember(thumbSizePx, aspectRatio) {
+        buildLocalThumbRequestSize(thumbSizePx, aspectRatio)
+    }
+    val cacheKey = remember(localUri, requestSize) {
+        "$localUri@${requestSize.widthPx}x${requestSize.heightPx}"
+    }
     var bitmap by remember(cacheKey) { mutableStateOf(LocalThumbCache.get(cacheKey)) }
     var fallbackToAsyncImage by remember(cacheKey) { mutableStateOf(false) }
     val uri = remember(localUri) { runCatching { Uri.parse(localUri) }.getOrNull() }
-    // 4c: 滚动中跳过淡入动画，直接设为 1f；停止后恢复动画过渡。
+    // 滚动中不做淡入，避免快速滑动时闪烁。
     val bitmapAlpha by animateFloatAsState(
         targetValue = if (bitmap != null || isScrolling) 1f else 0f,
-        animationSpec = if (isScrolling) tween(durationMillis = 0) else tween(durationMillis = 180),
+        animationSpec = if (isScrolling) tween(durationMillis = 0) else tween(durationMillis = 160),
         label = "local_thumb_alpha"
     )
 
     LaunchedEffect(cacheKey, uri) {
         if (bitmap != null || fallbackToAsyncImage) return@LaunchedEffect
-        val loaded = loadLocalThumbnailBitmap(context, uri, thumbSizePx)
+        val loaded = loadLocalThumbnailBitmap(
+            context = context,
+            uri = uri,
+            requestWidthPx = requestSize.widthPx,
+            requestHeightPx = requestSize.heightPx
+        )
         if (loaded != null) {
             LocalThumbCache.put(cacheKey, loaded)
             bitmap = loaded
         } else {
-            // 兜底：系统缩略图不可用时回退到常规 AsyncImage 路径。
+            // 兜底：系统缩略图不可用时退回 Coil 常规加载。
             fallbackToAsyncImage = true
         }
     }
@@ -2286,12 +2304,11 @@ private fun LocalThumbnailImage(
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(localUri)
-                    .crossfade(180)
+                    .crossfade(120)
                     .allowHardware(true)
-                    // 本地兜底走原图解码时使用精确尺寸，减少糊图。
                     .precision(Precision.EXACT)
                     .scale(Scale.FILL)
-                    .size(thumbSizePx, thumbSizePx)
+                    .size(requestSize.widthPx, requestSize.heightPx)
                     .build(),
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
@@ -2301,7 +2318,6 @@ private fun LocalThumbnailImage(
         }
 
         else -> {
-            // 加载期间保留占位背景，减少闪烁。
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2311,23 +2327,61 @@ private fun LocalThumbnailImage(
     }
 }
 
+private data class LocalThumbRequestSize(
+    val widthPx: Int,
+    val heightPx: Int
+)
+
+private fun buildLocalThumbRequestSize(
+    longEdgePx: Int,
+    aspectRatio: Float?
+): LocalThumbRequestSize {
+    val safeLongEdge = longEdgePx.coerceAtLeast(1)
+    val safeAspect = aspectRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f
+    return if (safeAspect >= 1f) {
+        LocalThumbRequestSize(
+            widthPx = safeLongEdge,
+            heightPx = (safeLongEdge / safeAspect).roundToInt().coerceAtLeast(1)
+        )
+    } else {
+        LocalThumbRequestSize(
+            widthPx = (safeLongEdge * safeAspect).roundToInt().coerceAtLeast(1),
+            heightPx = safeLongEdge
+        )
+    }
+}
+
 private suspend fun loadLocalThumbnailBitmap(
     context: android.content.Context,
     uri: Uri?,
-    thumbSizePx: Int
+    requestWidthPx: Int,
+    requestHeightPx: Int
 ): Bitmap? = withContext(Dispatchers.IO) {
     if (uri == null) return@withContext null
     runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             context.contentResolver.loadThumbnail(
                 uri,
-                Size(thumbSizePx.coerceAtLeast(1), thumbSizePx.coerceAtLeast(1)),
+                Size(requestWidthPx.coerceAtLeast(1), requestHeightPx.coerceAtLeast(1)),
                 null
             )
         } else {
             null
         }
-    }.getOrNull()
+    }.getOrNull()?.let { bitmap ->
+        val minAcceptWidthPx = (requestWidthPx * LocalThumbMinAcceptRatio)
+            .roundToInt()
+            .coerceAtLeast(1)
+        val minAcceptHeightPx = (requestHeightPx * LocalThumbMinAcceptRatio)
+            .roundToInt()
+            .coerceAtLeast(1)
+        // 某些设备会返回固定小图，这里直接判低清并触发上层回退。
+        if (bitmap.width < minAcceptWidthPx || bitmap.height < minAcceptHeightPx) {
+            null
+        } else {
+            bitmap
+        }
+    }
 }
 
 @Composable

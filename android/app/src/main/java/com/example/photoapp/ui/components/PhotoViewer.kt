@@ -1,7 +1,10 @@
 package com.example.photoapp.ui.components
 
 import android.app.Activity
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -13,6 +16,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -61,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
@@ -78,7 +83,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -97,9 +101,11 @@ import com.example.photoapp.data.model.PhotoMetaResponse
 import com.example.photoapp.data.model.UnifiedPhotoItem
 import com.example.photoapp.data.repository.PhotoRepository
 import com.example.photoapp.data.repository.Result
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -188,6 +194,8 @@ fun ImmersivePhotoViewer(
     var dismissOverlayPhoto by remember { mutableStateOf<UnifiedPhotoItem?>(null) }
     // 退场浮层宽高比缓存，避免跨页关闭时比例跳变。
     var dismissOverlayAspect by remember { mutableFloatStateOf(0f) }
+    // 退场浮层是否已拿到首帧；未就绪前不隐藏 pager，避免开始闪动。
+    var dismissOverlayReady by remember { mutableStateOf(false) }
 
     // 是否有共享元素起点（不依赖 viewerSize，用于入场动画策略判断）。
     val hasSharedElementOrigin = frozenLaunchBoundsInWindow != null &&
@@ -220,6 +228,9 @@ fun ImmersivePhotoViewer(
         dismissOverlayPhoto != null
     // 入场/退场任一阶段都需要覆盖 pager。
     val sharedOverlayVisible = sharedElementOverlayVisible || sharedDismissActive
+    // 两阶段入场门控：先完成照片共享动画，再显示上下控制栏。
+    val chromeEnterReady = !sharedElementOverlayVisible
+    val chromeControlsVisible = controlsVisible && chromeEnterReady
 
     // key(viewerSessionToken) 已保证每次打开是全新 composable，remember 初始值即正确状态。
     // 仅处理无共享元素起点的降级：直接跳过动画。
@@ -270,7 +281,9 @@ fun ImmersivePhotoViewer(
         }
         dismissing = true
         dismissOverlayPhoto = currentPhoto
-        dismissOverlayAspect = 0f
+        // 退场优先复用入场阶段确定的宽高比，保证路径与入场反向对称。
+        dismissOverlayAspect = sharedThumbAspect.takeIf { it > 0f } ?: 0f
+        dismissOverlayReady = false
         controlsVisible = false
         detailVisible = false
         // 保证退场起点稳定：先回到完整详情态再执行回收。
@@ -332,6 +345,7 @@ fun ImmersivePhotoViewer(
         // 点击后显示系统栏；默认沉浸隐藏。
         // 共享元素阶段保持原页面系统栏状态，避免入场瞬间闪动。
         // 退场共享动画期间强制维持系统栏可见，避免 onDispose 时主页面发生可见抖动。
+        // 系统栏仍按用户控制态驱动，避免入场早期“先隐藏再显示”导致底层照片墙抖动感。
         val showSystemBars = controlsVisible ||
             detailVisible ||
             sharedDismissActive ||
@@ -417,8 +431,13 @@ fun ImmersivePhotoViewer(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        // 共享元素覆盖期间隐藏 pager，展开完成后瞬切显示。
-                        alpha = if (sharedOverlayVisible) 0f else 1f
+                        // 入场共享层可直接覆盖；退场需等浮层首帧就绪后再隐藏 pager，避免首帧闪白。
+                        val shouldHidePager = when {
+                            !sharedOverlayVisible -> false
+                            sharedDismissActive -> dismissOverlayReady
+                            else -> true
+                        }
+                        alpha = if (shouldHidePager) 0f else 1f
                     },
                 userScrollEnabled = pagerScrollEnabled,
                 key = { photos.getOrNull(it)?.uid ?: it }
@@ -548,6 +567,20 @@ fun ImmersivePhotoViewer(
                         .crossfade(false)
                         .build()
                 }
+                val localOverlayUri = overlayPhoto.localUri
+                // 本地共享层缩略图尺寸按起点实际尺寸计算，不受固定值限制。
+                val localOverlayThumbSizePx = remember(launchBoundsLocalPx) {
+                    val launchEdge = max(launchBoundsLocalPx.width, launchBoundsLocalPx.height)
+                        .coerceAtLeast(1f)
+                    (launchEdge * LocalOverlayThumbOversampleFactor)
+                        .roundToInt()
+                        .coerceAtLeast(1)
+                }
+                val localOverlayAspectRatio = if ((overlayPhoto.width ?: 0) > 0 && (overlayPhoto.height ?: 0) > 0) {
+                    overlayPhoto.width!!.toFloat() / overlayPhoto.height!!.toFloat()
+                } else {
+                    null
+                }
 
                 // 简化共享元素：图片直接 Crop 填满 viewportRect（与照片墙一致）。
                 // viewport 从 cellRect 过渡到 viewerFitRect 的过程中，
@@ -568,56 +601,99 @@ fun ImmersivePhotoViewer(
 
                 Box(
                     modifier = Modifier
-                        .offset {
-                            IntOffset(
-                                x = viewportRect.left.roundToInt(),
-                                y = viewportRect.top.roundToInt()
-                            )
-                        }
                         .size(
                             width = with(density) { viewportRect.width.toDp() },
                             height = with(density) { viewportRect.height.toDp() }
                         )
                         .graphicsLayer {
+                            // 使用浮点平移，避免 IntOffset 取整导致最后一帧抖动。
+                            translationX = viewportRect.left
+                            translationY = viewportRect.top
                             shape = RoundedCornerShape(cornerRadius.dp)
                             clip = true
                             alpha = 1f
                         }
                 ) {
-                    AsyncImage(
-                        model = overlayRequest,
-                        onSuccess = { state ->
-                            val drawable = state.result.drawable
-                            val iw = drawable.intrinsicWidth
-                            val ih = drawable.intrinsicHeight
-                            if (iw > 0 && ih > 0) {
-                                val aspect = iw.toFloat() / ih.toFloat()
-                                if (sharedDismissActive) {
-                                    if (dismissOverlayAspect <= 0f) {
-                                        dismissOverlayAspect = aspect
-                                    }
-                                } else {
-                                    if (sharedThumbAspect <= 0f) {
-                                        sharedThumbAspect = aspect
+                    if (!localOverlayUri.isNullOrBlank()) {
+                        SharedOverlayLocalThumbnail(
+                            context = context,
+                            localUri = localOverlayUri,
+                            thumbSizePx = localOverlayThumbSizePx,
+                            aspectRatio = localOverlayAspectRatio,
+                            contentDescription = overlayPhoto.fileName,
+                            onReady = { width, height ->
+                                if (width > 0 && height > 0) {
+                                    val aspect = width.toFloat() / height.toFloat()
+                                    if (sharedDismissActive) {
+                                        if (dismissOverlayAspect <= 0f) {
+                                            dismissOverlayAspect = aspect
+                                        }
+                                    } else {
+                                        if (sharedThumbAspect <= 0f) {
+                                            sharedThumbAspect = aspect
+                                        }
                                     }
                                 }
-                            }
-                            sharedThumbReady = true
-                        },
-                        onError = {
-                            sharedThumbReady = true
-                            scope.launch { thumbRevealProgress.snapTo(1f) }
-                        },
-                        contentDescription = overlayPhoto.fileName,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                                if (sharedDismissActive) {
+                                    dismissOverlayReady = true
+                                } else {
+                                    sharedThumbReady = true
+                                }
+                            },
+                            onError = {
+                                if (sharedDismissActive) {
+                                    dismissOverlayReady = true
+                                } else {
+                                    sharedThumbReady = true
+                                    scope.launch { thumbRevealProgress.snapTo(1f) }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        AsyncImage(
+                            model = overlayRequest,
+                            onSuccess = { state ->
+                                val drawable = state.result.drawable
+                                val iw = drawable.intrinsicWidth
+                                val ih = drawable.intrinsicHeight
+                                if (iw > 0 && ih > 0) {
+                                    val aspect = iw.toFloat() / ih.toFloat()
+                                    if (sharedDismissActive) {
+                                        if (dismissOverlayAspect <= 0f) {
+                                            dismissOverlayAspect = aspect
+                                        }
+                                    } else {
+                                        if (sharedThumbAspect <= 0f) {
+                                            sharedThumbAspect = aspect
+                                        }
+                                    }
+                                }
+                                if (sharedDismissActive) {
+                                    dismissOverlayReady = true
+                                } else {
+                                    sharedThumbReady = true
+                                }
+                            },
+                            onError = {
+                                if (sharedDismissActive) {
+                                    dismissOverlayReady = true
+                                } else {
+                                    sharedThumbReady = true
+                                    scope.launch { thumbRevealProgress.snapTo(1f) }
+                                }
+                            },
+                            contentDescription = overlayPhoto.fileName,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
 
             // 顶部控制栏
             AnimatedVisibility(
-                visible = controlsVisible,
+                visible = chromeControlsVisible,
                 enter = fadeIn(tween(120)) + slideInVertically(tween(120)) { -it },
                 exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { -it },
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -640,7 +716,7 @@ fun ImmersivePhotoViewer(
 
             // 底部控制栏
             AnimatedVisibility(
-                visible = controlsVisible && !detailVisible,
+                visible = chromeControlsVisible && !detailVisible,
                 enter = fadeIn(tween(120)) + slideInVertically(tween(120)) { it },
                 exit = fadeOut(tween(120)) + slideOutVertically(tween(120)) { it },
                 modifier = Modifier.align(Alignment.BottomCenter)
@@ -701,7 +777,6 @@ private fun ZoomableImageUnified(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val gridThumbSizePx = with(density) { 118.dp.roundToPx() }
 
     // ===== 状态定义 =====
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -1130,70 +1205,34 @@ private fun ZoomableImageUnified(
             ),
         contentAlignment = Alignment.Center
     ) {
-        // 详情页内：先显示 thumb，viewer 就绪后直接切换到大图。
-        val thumbModelData = buildViewerThumbModel(photo, adminToken)
+        // 详情页恢复为直接显示大图（viewer/raw），不再显示缩略图。
         val modelData = buildViewerImageModel(photo, adminToken)
-        var detailReady by remember(photo.uid) { mutableStateOf(false) }
-
-        if (thumbModelData != null && !detailReady) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(thumbModelData)
-                    .allowHardware(true)
-                    .precision(Precision.INEXACT)
-                    .memoryCacheKey(buildThumbMemoryCacheKey(thumbModelData, gridThumbSizePx))
-                    .scale(Scale.FILL)
-                    .size(gridThumbSizePx, gridThumbSizePx)
-                    .crossfade(false)
-                    .build(),
-                contentDescription = photo.fileName,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offsetX
-                        translationY = offsetY + dismissOffsetY.value
-                }
-            )
-        }
-
+            ?: buildViewerThumbModel(photo, adminToken)
+        val transformModifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                translationX = offsetX
+                translationY = offsetY + dismissOffsetY.value
+            }
         AsyncImage(
             model = ImageRequest.Builder(context)
                 .data(modelData)
                 .allowHardware(false)
+                .precision(Precision.INEXACT)
                 .crossfade(false)
                 .build(),
-            onLoading = {
-                detailReady = false
-            },
             onSuccess = { state ->
-                detailReady = true
                 val drawable = state.result.drawable
                 sourceImageSize = IntSize(
                     width = drawable.intrinsicWidth.coerceAtLeast(0),
                     height = drawable.intrinsicHeight.coerceAtLeast(0)
                 )
             },
-            onError = {
-                // 高清失败时保留缩略层，不让画面闪黑。
-                if (thumbModelData == null) {
-                    detailReady = true
-                }
-            },
             contentDescription = photo.fileName,
             contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offsetX
-                    translationY = offsetY + dismissOffsetY.value
-                    // 有缩略图时等待 viewer 解码完成后再显示，避免半加载闪烁。
-                    alpha = if (detailReady || thumbModelData == null) 1f else 0f
-                }
+            modifier = transformModifier
         )
 
         // 缩放比例指示器
@@ -1328,6 +1367,154 @@ private fun VideoPlayerUnified(
     }
 }
 
+@Composable
+private fun SharedOverlayLocalThumbnail(
+    context: android.content.Context,
+    localUri: String,
+    thumbSizePx: Int,
+    aspectRatio: Float? = null,
+    contentDescription: String,
+    onReady: (Int, Int) -> Unit,
+    onError: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val requestSize = remember(thumbSizePx, aspectRatio) {
+        buildLocalThumbRequestSize(thumbSizePx, aspectRatio)
+    }
+    val uri = remember(localUri) { runCatching { Uri.parse(localUri) }.getOrNull() }
+    var bitmap by remember(localUri, requestSize) { mutableStateOf<Bitmap?>(null) }
+    var fallbackToAsync by remember(localUri, requestSize) { mutableStateOf(false) }
+    var reportedReady by remember(localUri, requestSize) { mutableStateOf(false) }
+
+    LaunchedEffect(uri, requestSize, fallbackToAsync) {
+        if (bitmap != null || fallbackToAsync) return@LaunchedEffect
+        val loaded = loadSharedOverlayLocalThumbnailBitmap(
+            context = context,
+            uri = uri,
+            requestWidthPx = requestSize.widthPx,
+            requestHeightPx = requestSize.heightPx
+        )
+        if (loaded != null) {
+            bitmap = loaded
+        } else {
+            // 兜底：系统缩略图不可用时回退到 Coil 常规加载。
+            fallbackToAsync = true
+        }
+    }
+
+    LaunchedEffect(bitmap, reportedReady) {
+        val readyBitmap = bitmap ?: return@LaunchedEffect
+        if (reportedReady) return@LaunchedEffect
+        reportedReady = true
+        onReady(readyBitmap.width, readyBitmap.height)
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!.asImageBitmap(),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+        )
+        return
+    }
+
+    if (fallbackToAsync) {
+        AsyncImage(
+            model = ImageRequest.Builder(context)
+                .data(localUri)
+                .allowHardware(true)
+                .crossfade(false)
+                .precision(Precision.EXACT)
+                .scale(Scale.FILL)
+                .size(requestSize.widthPx, requestSize.heightPx)
+                .memoryCacheKey(
+                    buildThumbMemoryCacheKey(
+                        model = "${localUri}@${requestSize.widthPx}x${requestSize.heightPx}",
+                        sizePx = requestSize.widthPx
+                    )
+                )
+                .build(),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            onSuccess = { state ->
+                if (!reportedReady) {
+                    reportedReady = true
+                    val drawable = state.result.drawable
+                    onReady(drawable.intrinsicWidth, drawable.intrinsicHeight)
+                }
+            },
+            onError = {
+                if (!reportedReady) {
+                    reportedReady = true
+                    onError()
+                }
+            },
+            modifier = modifier
+        )
+        return
+    }
+
+    Box(modifier = modifier)
+}
+
+private data class LocalThumbRequestSize(
+    val widthPx: Int,
+    val heightPx: Int
+)
+
+private fun buildLocalThumbRequestSize(
+    longEdgePx: Int,
+    aspectRatio: Float?
+): LocalThumbRequestSize {
+    val safeLongEdge = longEdgePx.coerceAtLeast(1)
+    val safeAspect = aspectRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f
+    return if (safeAspect >= 1f) {
+        LocalThumbRequestSize(
+            widthPx = safeLongEdge,
+            heightPx = (safeLongEdge / safeAspect).roundToInt().coerceAtLeast(1)
+        )
+    } else {
+        LocalThumbRequestSize(
+            widthPx = (safeLongEdge * safeAspect).roundToInt().coerceAtLeast(1),
+            heightPx = safeLongEdge
+        )
+    }
+}
+
+private suspend fun loadSharedOverlayLocalThumbnailBitmap(
+    context: android.content.Context,
+    uri: Uri?,
+    requestWidthPx: Int,
+    requestHeightPx: Int
+): Bitmap? = withContext(Dispatchers.IO) {
+    if (uri == null) return@withContext null
+    runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.contentResolver.loadThumbnail(
+                uri,
+                Size(requestWidthPx.coerceAtLeast(1), requestHeightPx.coerceAtLeast(1)),
+                null
+            )
+        } else {
+            null
+        }
+    }.getOrNull()?.let { bitmap ->
+        val minAcceptWidthPx = (requestWidthPx * LocalThumbMinAcceptRatio)
+            .roundToInt()
+            .coerceAtLeast(1)
+        val minAcceptHeightPx = (requestHeightPx * LocalThumbMinAcceptRatio)
+            .roundToInt()
+            .coerceAtLeast(1)
+        // 系统若只返回固定小图，会导致末帧清晰度跳变，这里直接回退到 Coil 精确解码。
+        if (bitmap.width < minAcceptWidthPx || bitmap.height < minAcceptHeightPx) {
+            null
+        } else {
+            bitmap
+        }
+    }
+}
+
 private fun buildViewerImageModel(photo: UnifiedPhotoItem, adminToken: String?): String? {
     if (isVideoMedia(photo.mediaType)) {
         return buildViewerThumbModel(photo, adminToken)
@@ -1428,10 +1615,14 @@ private const val MIN_SCALE = 1f
 private const val MAX_SCALE = 5f
 private const val DOUBLE_TAP_SCALE = 2.5f
 // 共享元素放大时长。
-private const val SharedElementGrowDurationMs = 300
+private const val SharedElementGrowDurationMs = 220
 // 共享元素回收时长。
-private const val SharedElementShrinkDurationMs = 280
+private const val SharedElementShrinkDurationMs = SharedElementGrowDurationMs
 private const val SharedThumbFallbackTimeoutMs = 520
+// 本地共享层缩略图取样倍率：与照片墙本地缩略图策略保持一致。
+private const val LocalOverlayThumbOversampleFactor = 1.35f
+// 系统缩略图最低可接受清晰度比例，低于该比例时回退到 Coil 精确解码。
+private const val LocalThumbMinAcceptRatio = 0.85f
 
 // 双击缩放动画 - 快速流畅
 private val doubleTapSpec = tween<Float>(
