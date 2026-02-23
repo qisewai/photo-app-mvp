@@ -244,10 +244,8 @@ fun ImmersivePhotoViewer(
 
     LaunchedEffect(sharedThumbReady, hasLaunchBounds) {
         if (hasLaunchBounds && sharedThumbReady && thumbRevealProgress.value < 0.999f) {
-            // 先稳定一帧缩略图起点，再启动过渡，避免首帧尺寸突变。
             if (!enterAnimationStarted) {
                 enterAnimationStarted = true
-                delay(16)
             }
             thumbRevealProgress.animateTo(
                 1f,
